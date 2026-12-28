@@ -7,6 +7,9 @@ on:
   release:
     types: [published]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -14,6 +17,8 @@ jobs:
   build_mac:
     name: Build on macOS
     runs-on: macos-latest
+    permissions:
+      contents: write
 
     steps:
     - uses: actions/checkout@v3
@@ -32,10 +37,20 @@ jobs:
       with:
         name: macOS build (universal)
         path: ifrextractor
+    - name: Upload to releases
+      if: github.event_name == 'release'
+      uses: svenstaro/upload-release-action@v2
+      with:
+        repo_token: ${{ secrets.GITHUB_TOKEN }}
+        file: ifrextractor
+        asset_name: ifrextractor-macos-universal
+        tag: ${{ github.ref }}
 
   build_freebsd:
     name: Build on FreeBSD
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v3
       - name: Build on FreeBSD inside macOS VM
@@ -52,10 +67,20 @@ jobs:
         with:
           name: FreeBSD build
           path: target/release/ifrextractor
+      - name: Upload to releases
+        if: github.event_name == 'release'
+        uses: svenstaro/upload-release-action@v2
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          file: target/release/ifrextractor
+          asset_name: ifrextractor-freebsd
+          tag: ${{ github.ref }}
 
   build_linux:
     name: Build on Linux
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
     - uses: actions/checkout@v3
@@ -66,10 +91,20 @@ jobs:
       with:
         name: Linux build
         path: target/release/ifrextractor
+    - name: Upload to releases
+      if: github.event_name == 'release'
+      uses: svenstaro/upload-release-action@v2
+      with:
+        repo_token: ${{ secrets.GITHUB_TOKEN }}
+        file: target/release/ifrextractor
+        asset_name: ifrextractor-linux
+        tag: ${{ github.ref }}
 
   build_windows:
     name: Build on Windows
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
     - uses: actions/checkout@v3
     - name: Build
@@ -79,4 +114,11 @@ jobs:
       with:
         name: Windows build
         path: target/release/ifrextractor.exe
-      
+    - name: Upload to releases
+      if: github.event_name == 'release'
+      uses: svenstaro/upload-release-action@v2
+      with:
+        repo_token: ${{ secrets.GITHUB_TOKEN }}
+        file: target/release/ifrextractor.exe
+        asset_name: ifrextractor-windows.exe
+        tag: ${{ github.ref }}
