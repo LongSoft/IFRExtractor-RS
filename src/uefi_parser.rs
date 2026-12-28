@@ -21,7 +21,6 @@ pub fn guid(input: &[u8]) -> nom8::IResult<&[u8], Guid> {
     let (input, d1) = nom8::number::complete::le_u32(input)?;
     let (input, d2) = nom8::number::complete::le_u16(input)?;
     let (input, d3) = nom8::number::complete::le_u16(input)?;
-    // count_fixed!(u8, le_u8, 8): exactly 8 bytes as [u8; 8]
     let (input, d4s) = nom8::bytes::complete::take(8usize).parse(input)?;
     let mut d4 = [0u8; 8];
     d4.copy_from_slice(d4s);
@@ -96,9 +95,8 @@ impl From<u8> for HiiPackageType {
     }
 }
 
-// Phase 2 module 1: package headers + string-package chain, ported to nom 8.
-// Faithful port: same Ok/Err outcomes as the nom 4 originals; only error
-// positions may differ. `use` items are module-level and valid mid-file.
+// Package-header and string-package parsing preserves the original Ok/Err outcomes;
+// only error positions may differ.
 use nom8::Parser;
 
 fn verr<'a>(input: &'a [u8]) -> nom8::Err<nom8::error::Error<&'a [u8]>> {
@@ -143,18 +141,14 @@ fn hii_string_package_candidate_helper(input: &[u8]) -> nom8::IResult<&[u8], usi
     if hs != 0x34 {
         return Err(verr(input));
     }
-    // Judge ruling 2026-12-28 "b - remove phantoms": StringInfoOffset must
-    // equal HdrSize (EDK2 generator invariant; verified on real packages —
-    // verify/check_pointer_frame.py and the framework arbitration found every
-    // real package with sio == hs == 0x34).
+    // StringInfoOffset must equal HdrSize under the EDK2 generator invariant;
+    // this rejects candidates that merely resemble a string package.
     let (input, sio) = nom8::number::complete::le_u32(input)?;
     if sio != hs {
         return Err(verr(input));
     }
-    // …and the language bytes must be printable ASCII (spec: CHAR8[]
-    // null-terminated language string). This kills the phantom class whose
-    // "language" is string-data mojibake (CJK UCS2 content matching the old
-    // weak signature — verify/scan-loop-skipwalk-evidence.md).
+    // The format uses printable CHAR8 language metadata; restricting these bytes to
+    // printable ASCII rejects string data masquerading as language metadata.
     let (input, _lw) = nom8::bytes::complete::take(32usize).parse(input)?; // LanguageWindow[16]
     let (input, _ln) = nom8::number::complete::le_u16(input)?; // LanguageName
     let lang_len = (hs - 0x2F) as usize; // hs == 0x34 verified above
@@ -162,8 +156,6 @@ fn hii_string_package_candidate_helper(input: &[u8]) -> nom8::IResult<&[u8], usi
     if !lang.iter().all(|&b| (0x20..=0x7Eu8).contains(&b)) {
         return Err(verr(input));
     }
-    // Reposition to len-2 for the existing tail check (currently at
-    // 46 + lang_len from the candidate start).
     let skip = match len.checked_sub(2 + 46 + lang_len as u32) {
         Some(v) => v as usize,
         None => return Err(verr(input)),
@@ -194,12 +186,8 @@ fn hii_form_package_candidate_helper(input: &[u8]) -> nom8::IResult<&[u8], usize
     if op != 0x0E {
         return Err(verr(input));
     }
-    // Task 6 fix (RED: task6_tests form_candidate_len5/len6): checked
-    // subtraction. The old arithmetic verified only len > 4, so len 5/6
-    // underflowed (debug panic / release wrap, finding 2). A form package
-    // shorter than header(4) + FormSet op(1) + End(2) cannot be valid
-    // (UEFI 2.11 §33.3.5.2 package Length, §33.3.8.3 op header), so reject
-    // cleanly. Release behavior is unchanged (wrap already yielded clean Err).
+    // A form package shorter than its header, FormSet opcode, and End marker is invalid;
+    // checked subtraction rejects it without underflow. Release behavior remains a clean Err.
     let skip = match len.checked_sub(0x04 + 0x01 + 0x02) {
         Some(v) => v,
         None => return Err(verr(input)),
@@ -299,29 +287,18 @@ pub struct HiiSibtBlock<'a> {
 }
 
 impl<'a> HiiSibtBlock<'a> {
-    /// Panic-free payload access (panel R1-F2 hardening, judge-approved).
-    /// hii_sibt_block emits Some(Data) for every non-End block by construction;
-    /// this helper keeps that invariant local instead of relying on every call
-    /// site, so a future change cannot silently reintroduce an unwrap panic.
+    /// Centralize panic-free access to SIBT payloads with `unwrap_or(&[])`.
+    /// Non-END blocks normally carry Some(Data); the empty fallback also covers manually
+    /// constructed None values.
     pub fn data_or_empty(&self) -> &'a [u8] {
         self.Data.unwrap_or(&[])
     }
 }
 
 pub fn hii_sibt_blocks(input: &[u8]) -> nom8::IResult<&[u8], Vec<HiiSibtBlock<'_>>> {
-    // Judge ruling 2026-12-28 "a - terminate at end": the walk terminates at
-    // the first EFI_HII_SIBT_END block, per UEFI 2.11 §33.3.6.2 ("Processing
-    // continues until an EFI_HII_SIBT_END block is found") and the in-image
-    // Insyde HiiDatabaseDxe walk (disassembled from hiidb_pe.bin, walk at
-    // vaddr 0xCDC0-0xD035: loop tail `test al,al; jne dispatch` falls through
-    // to the END handler). This overrides the earlier continue-past-END
-    // behavior (which matched the C++ original UEFI.cpp and the pristine nom4
-    // baseline); the measured cost is recorded in
-    // verify/scan-loop-skipwalk-evidence.md (526 real-text strings on image
-    // 839c0737…, accepted per ruling).
-    // Error semantics preserved from many1: Err when the first block fails,
-    // partial-Ok (blocks so far) when a later block fails. No panics; a
-    // zero-progress guard prevents any infinite loop.
+    // Stop at the first END block as required by UEFI 2.11 §33.3.6.2; this intentionally
+    // changes the earlier continue-past-END behavior. An invalid first block returns Err,
+    // a later error returns the blocks parsed so far, and zero progress is rejected.
     let mut blocks: Vec<HiiSibtBlock<'_>> = Vec::new();
     let mut rest = input;
     loop {
@@ -348,22 +325,14 @@ pub fn hii_sibt_blocks(input: &[u8]) -> nom8::IResult<&[u8], Vec<HiiSibtBlock<'_
     Ok((rest, blocks))
 }
 
-/// Phase 2 module 2: SIBT block parser ported to nom 8. `switch!` becomes `le_u8` + match.
-/// Data is exactly the bytes consumed after the BlockType byte (UEFI 2.11 §33.3.6.2,
-/// Table 33.17). Classified intended fixes (verify/classifications.json): 0x11/0x12/0x13
-/// (§33.3.6.2.8-.10), 0x15/0x16/0x17 (§33.3.6.2.12-.14), the missing 0x13 arm (was a
-/// duplicate 0x12), and the Ext1/2/4 arms (§33.3.6.2.3: Length is the WHOLE block size
-/// per the spec text and EDK2 FindStringBlock, judge ruling; each Ext arm takes
-/// Length-2-w payload bytes with a checked guard, so the stream advances exactly Length
-/// bytes). Zero-count 0x12/0x16 panic-safety is covered by the sibt_zero12/16 fixtures.
+/// Data is exactly the bytes consumed after BlockType (UEFI 2.11 §33.3.6.2, Table 33.17).
+/// Ext block Length includes the whole block, so checked payload subtraction keeps the
+/// stream aligned. Zero-count 0x12/0x16 blocks are handled without panicking.
 pub fn hii_sibt_block(input: &[u8]) -> nom8::IResult<&[u8], HiiSibtBlock<'_>> {
     let (body, typ) = nom8::number::complete::le_u8(input)?;
     let block_type = HiiSibtType::from(typ);
     if typ == 0x00 {
-        // End block: header only, no data (the old cond_with_error!(len > 0, ...) yielded None).
-        // Walk-level semantics (terminate at END vs continue past it) live in
-        // hii_sibt_blocks — judge ruling 2026-12-28 "a - terminate at end"
-        // (spec §33.3.6.2 + in-image Insyde walk; see verify/scan-loop-skipwalk-evidence.md).
+        // END has no payload. The walk stops here; see hii_sibt_blocks for the termination rule.
         return Ok((body, HiiSibtBlock { Type: block_type, Data: None }));
     }
     let (rest, ()) = match typ {
@@ -379,8 +348,7 @@ pub fn hii_sibt_block(input: &[u8]) -> nom8::IResult<&[u8], HiiSibtBlock<'_>> {
         0x21 => { let (i, _) = nom8::number::complete::le_u16(body)?; (i, ()) }
         0x22 => { let (i, _) = nom8::number::complete::le_u8(body)?; (i, ()) }
         0x30 => {
-            // §33.3.6.2.3 + EDK2 FindStringBlock (judge ruling): Length is the WHOLE
-            // block size, so payload = Length - 2 - w (w = Length-field width = 1).
+            // Ext1 Length includes the whole block; payload length is Length - 2 - w (w = 1).
             let (i, _) = nom8::number::complete::le_u8(body)?;
             let (j, l) = nom8::number::complete::le_u8(i)?;
             let n = match l.checked_sub(3) { Some(n) => n, None => return Err(verr(j)) };
@@ -475,9 +443,8 @@ pub struct IfrOperation<'a> {
     pub Length: u8,
     pub ScopeStart: bool,
     pub Data: Option<&'a [u8]>,
-    /// Judge ruling 2026-12-28 (C refined: "exact, covers everything"): the
-    /// COMPLETE op byte slice exactly as parsed — opcode byte, raw length byte
-    /// (including the scope bit), and payload — captured at parse time.
+    /// The complete original operation bytes—opcode, raw length including the scope bit,
+    /// and payload—are retained so RawData reproduces the input exactly.
     pub Raw: &'a [u8],
 }
 
@@ -508,8 +475,8 @@ pub fn ifr_operations(input: &[u8]) -> nom8::IResult<&[u8], Vec<IfrOperation<'_>
     nom8::multi::many1(nom8::combinator::complete(ifr_operation)).parse(input)
 }
 
-/// Task 3 ruling: `Data` stays `Option<&[u8]>`; zero-payload ops yield an empty slice through
-/// this helper instead of panicking at `Data.unwrap()` call sites (finding 1, intended fix).
+/// `Data` remains optional; zero-payload ops use an empty slice instead of `unwrap()`,
+/// preventing malformed input from panicking.
 impl<'a> IfrOperation<'a> {
     pub fn data_or_empty(&self) -> &'a [u8] {
         self.Data.unwrap_or(&[])
@@ -1175,12 +1142,9 @@ pub struct HiiRef {
 }
 
 pub fn hii_ref(input: &[u8]) -> nom8::IResult<&[u8], HiiRef> {
-    // peek!(rest) bound once at entry; all cond thresholds use that snapshot.
     let remaining = input.len();
-    // OFF-BY-TWO FIX: DevicePathStringId threshold 24 -> 22. The optional span
-    // is QuestionId(2) + FormId(2) + FormSetGuid(16) + DevicePathStringId(2)
-    // = 22 bytes (UEFI 2.11 section 33.3.8.3.59); 24 dropped the field on
-    // 22-23 byte spans.
+    // The optional span is 22 bytes (UEFI 2.11 §33.3.8.3.59). A 24-byte threshold
+    // would lose DevicePathStringId on 22–23-byte inputs.
     let (input, qid) = nom8::combinator::cond(remaining >= 2, nom8::number::complete::le_u16).parse(input)?;
     let (input, fid) = nom8::combinator::cond(remaining >= 4, nom8::number::complete::le_u16).parse(input)?;
     let (input, fsg) = nom8::combinator::cond(remaining >= 20, guid).parse(input)?;
@@ -1248,7 +1212,6 @@ impl fmt::Display for IfrTypeValue {
 }
 
 fn ifr_type_value(input: &[u8]) -> nom8::IResult<&[u8], IfrTypeValue> {
-    // nom 4 switch!(le_u8, ...) -> le_u8 + Rust match (same mapping as SIBT).
     let (input, tag) = nom8::number::complete::le_u8(input)?;
     let (input, val) = match tag {
         0x00 => {
@@ -1300,7 +1263,7 @@ fn ifr_type_value(input: &[u8]) -> nom8::IResult<&[u8], IfrTypeValue> {
         }
         x => (input, IfrTypeValue::Unknown(x)),
     };
-    // nom 4 ended with `>> rest`: consume and discard everything remaining.
+    // Consume and discard all remaining input.
     Ok((&input[input.len()..], val))
 }
 
@@ -1346,7 +1309,6 @@ pub fn ifr_action(input: &[u8]) -> nom8::IResult<&[u8], IfrAction> {
     let (input, vsid) = nom8::number::complete::le_u16(input)?;
     let (input, vsin) = nom8::number::complete::le_u16(input)?;
     let (input, qf) = nom8::number::complete::le_u8(input)?;
-    // peek!(rest) bound once at this point; cond_with_error!(r.len() >= 2, le_u16) -> cond(...)
     let remaining = input.len();
     let (input, csid) = nom8::combinator::cond(remaining >= 2, nom8::number::complete::le_u16).parse(input)?;
     Ok((input, IfrAction {
@@ -1398,11 +1360,9 @@ pub fn ifr_form_set(input: &[u8]) -> nom8::IResult<&[u8], IfrFormSet> {
     let (input, mg) = guid(input)?;
     let (input, tsid) = nom8::number::complete::le_u16(input)?;
     let (input, hsid) = nom8::number::complete::le_u16(input)?;
-    // peek!(rest) bound once here; all three conditions use that snapshot.
     let remaining = input.len();
     let (input, flags) = nom8::combinator::cond(remaining > 0, nom8::number::complete::le_u8).parse(input)?;
-    // value!(flags.unwrap() & 0x03) consumes no input; flags is Some whenever
-    // remaining > 0, so the unwrap cannot panic here (same as nom 4).
+    // flags is present whenever input remains, so reading it cannot panic.
     let guids_count = if remaining > 0 { Some(flags.unwrap() & 0x03) } else { None };
     let (input, guids) = if remaining > 0 {
         let (i, v) = nom8::multi::count(guid, guids_count.unwrap() as usize).parse(input)?;
@@ -1443,11 +1403,9 @@ pub fn ifr_ref(input: &[u8]) -> nom8::IResult<&[u8], IfrRef> {
     let (input, vsid) = nom8::number::complete::le_u16(input)?;
     let (input, vsin) = nom8::number::complete::le_u16(input)?;
     let (input, qf) = nom8::number::complete::le_u8(input)?;
-    // peek!(rest) bound once here; cond thresholds use that snapshot.
     let remaining = input.len();
-    // OFF-BY-TWO FIX: DevicePathId threshold 24 -> 22. Optional span =
-    // FormId(2) + RefQuestionId(2) + FormSetGuid(16) + DevicePathId(2)
-    // = 22 bytes (UEFI 2.11 section 33.3.8.3.59).
+    // The optional span is 22 bytes (UEFI 2.11 §33.3.8.3.59). A 24-byte threshold
+    // would drop DevicePathId on 22–23-byte spans.
     let (input, fid) = nom8::combinator::cond(remaining >= 2, nom8::number::complete::le_u16).parse(input)?;
     let (input, rqid) = nom8::combinator::cond(remaining >= 4, nom8::number::complete::le_u16).parse(input)?;
     let (input, fsg) = nom8::combinator::cond(remaining >= 20, guid).parse(input)?;
@@ -1763,8 +1721,7 @@ pub fn ifr_var_store(input: &[u8]) -> nom8::IResult<&[u8], IfrVarStore> {
     let (input, g) = guid(input)?;
     let (input, vsid) = nom8::number::complete::le_u16(input)?;
     let (input, size) = nom8::number::complete::le_u16(input)?;
-    // take_until_and_consume!("\x00"): bytes before the NUL, and the NUL itself
-    // is consumed too.
+    // Return the bytes before the NUL and consume the NUL as well.
     let (input, name) = nom8::bytes::complete::take_until(&b"\x00"[..]).parse(input)?;
     let (input, _) = nom8::bytes::complete::take(1usize).parse(input)?;
     Ok((input, IfrVarStore {
@@ -1806,13 +1763,11 @@ pub struct IfrVarStoreEfi {
 }
 
 pub fn ifr_var_store_efi(input: &[u8]) -> nom8::IResult<&[u8], IfrVarStoreEfi> {
-    // peek!(rest) bound once at entry; cond thresholds use that snapshot.
     let remaining = input.len();
     let (input, vsid) = nom8::number::complete::le_u16(input)?;
     let (input, g) = guid(input)?;
     let (input, atr) = nom8::number::complete::le_u32(input)?;
     let (input, size) = nom8::combinator::cond(remaining >= 24, nom8::number::complete::le_u16).parse(input)?;
-    // cond_with_error!(remaining >= 26, take_until_and_consume!("\x00"))
     let (input, name) = if remaining >= 26 {
         let (i, n) = nom8::bytes::complete::take_until(&b"\x00"[..]).parse(input)?;
         let (i, _) = nom8::bytes::complete::take(1usize).parse(i)?;
@@ -2049,7 +2004,6 @@ pub struct IfrQuestionRef3 {
 }
 
 pub fn ifr_question_ref_3(input: &[u8]) -> nom8::IResult<&[u8], IfrQuestionRef3> {
-    // peek!(rest) bound once at entry; thresholds already cumulative/correct.
     let remaining = input.len();
     let (input, dpid) = nom8::combinator::cond(remaining >= 2, nom8::number::complete::le_u16).parse(input)?;
     let (input, qg) = nom8::combinator::cond(remaining >= 2 + 16, guid).parse(input)?;
@@ -2146,7 +2100,7 @@ pub struct IfrFormMap {
 
 pub fn ifr_form_map(input: &[u8]) -> nom8::IResult<&[u8], IfrFormMap> {
     let (input, fid) = nom8::number::complete::le_u16(input)?;
-    // many1!(complete!(p)): keep parsing until the first failure; at least one.
+    // Parse at least one method; stop at the first failure.
     let (input, mv) = nom8::multi::many1(nom8::combinator::complete(ifr_form_map_method)).parse(input)?;
     Ok((input, IfrFormMap {
         FormId: fid,
@@ -2339,9 +2293,6 @@ pub fn ifr_match_2(input: &[u8]) -> nom8::IResult<&[u8], IfrMatch2> {
     Ok((input, IfrMatch2 { Guid: g }))
 }
 
-//
-// Phase 1: parsing moved out of main.rs (behavior preserved)
-//
 pub fn sibt_skip2(input: &[u8]) -> nom8::IResult<&[u8], u16> {
     let (input, v) = nom8::number::complete::le_u16(input)?;
     Ok((input, v))
@@ -2358,7 +2309,6 @@ pub fn edk_name_id(input: &[u8]) -> nom8::IResult<&[u8], u16> {
     Ok((input, hi as u16 * 100 + lo as u16))
 }
 
-// Phase 1: SIBT consumer moved out of main.rs (behavior preserved)
 pub fn sibt_string_map(sibt_blocks: &[HiiSibtBlock]) -> HashMap<u16, String> {
     let mut string_id_map = HashMap::new();
         string_id_map.insert(0_u16, String::new());
@@ -2513,9 +2463,8 @@ mod sibt_ext_tests {
 
     #[test]
     fn sibt_ext1_data_includes_header_bytes() {
-        // Ext1: BlockType2(u8) + length(u8) + payload — UEFI 2.11 §33.3.6.2.3.
-        // Judge ruling: Length is the WHOLE block size (spec text + EDK2 FindStringBlock),
-        // so this well-formed block is 8 bytes with Length = 8 and 5 payload bytes.
+        // Ext1 layout: BlockType2(u8) + length(u8) + payload (UEFI 2.11 §33.3.6.2.3).
+        // Length includes the whole block; this fixture has Length = 8 and 5 payload bytes.
         let block = b"\x30\x01\x08\xaa\xbb\xcc\xdd\xee";
         let (rest, b) = hii_sibt_block(block).expect("Ext1 block should parse");
         assert!(rest.is_empty(), "stream must advance exactly Length (8) bytes");
@@ -2623,7 +2572,8 @@ mod cluster_d_tests {
         let (_, p) = ifr_guid_parsed(&input).expect("label parses");
         assert_eq!(p.Guid, IFR_TIANO_GUID);
         assert_eq!(p.Ext, IfrGuidExt::Edk2Label(Some(5)));
-        // Same op with 1-byte data -> None (old main.rs: done=false, fallback)
+        // A 1-byte Label payload is incomplete and uses the generic fallback instead of
+        // producing a name ID.
         let mut input = tiano_guid_bytes();
         input.extend_from_slice(&[0x00, 0x05]);
         let (_, p) = ifr_guid_parsed(&input).expect("short label parses");
@@ -2654,7 +2604,7 @@ mod cluster_d_tests {
             LineNumber: 2,
             Alignment: 3,
         }));
-        // Truncated banner -> Edk2Unknown (old main.rs: done=false, fallback)
+        // A truncated Banner cannot be parsed and uses the unknown-extended-op fallback.
         let mut input = tiano_guid_bytes();
         input.extend_from_slice(&[0x01, 0x34, 0x12]);
         let (_, p) = ifr_guid_parsed(&input).unwrap();
@@ -2689,7 +2639,7 @@ mod cluster_d_tests {
             QuestionId: 7,
             NameId: Some(5),
         });
-        // VarEqName with 3-byte data -> None (old main.rs: done=false)
+        // VarEqName yields a name ID only for a 2-byte payload; other lengths use the fallback.
         let mut input = framework_guid_bytes();
         input.extend_from_slice(&[0x01, 0x07, 0x00, 0x05, 0x00, 0x99]);
         let (_, p) = ifr_guid_parsed(&input).unwrap();
@@ -2716,12 +2666,8 @@ mod cluster_d_tests {
     }
 }
 
-// Phase 3 Cluster D: 0x5F GUID extended-data dispatch moved out of main.rs.
-// main.rs keeps only formatting and string-id collection decisions.
-// Semantics preserved from the two old main.rs sites (see cluster_d_tests):
-// edk_name_id was only ever called when Data.len() == 2 and then unwrapped;
-// Banner/Label/Timeout/Class/SubClass/VarEqName only "succeeded" (done=true)
-// under the same conditions encoded by the variants below.
+// Extended-op dispatch keeps the accepted cases and their generic fallbacks.
+// Name IDs are produced only for two-byte payloads, where parsing is infallible.
 #[derive(Debug, PartialEq, Eq)]
 pub enum IfrGuidExt<'a> {
     /// Neither IFR_TIANO_GUID nor IFR_FRAMEWORK_GUID.
@@ -2733,10 +2679,9 @@ pub enum IfrGuidExt<'a> {
     Edk2Timeout(Option<u16>),
     Edk2Class(Option<u16>),
     Edk2SubClass(Option<u16>),
-    /// TIANO GUID but the extended header/banner did not parse or the extended
-    /// op code is unknown (old main.rs: done stayed false -> generic fallback).
+    /// TIANO GUID with an invalid extended header/banner or unknown op uses the generic fallback.
     Edk2Unknown,
-    /// FRAMEWORK GUID, OptionKey extended op (always "done" in old main.rs).
+    /// FRAMEWORK GUID, OptionKey extended op; it is always handled rather than falling back.
     EdkOptionKey { QuestionId: u16, Data: &'a [u8] },
     /// FRAMEWORK GUID, VarEqName: NameId is Some only when Data.len() == 2.
     EdkVarEqName { QuestionId: u16, NameId: Option<u16> },
@@ -2747,15 +2692,14 @@ pub enum IfrGuidExt<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct IfrGuidParsed<'a> {
     pub Guid: Guid,
-    /// Raw bytes after the 16-byte GUID (old main.rs generic fallback print).
+    /// Raw bytes following the 16-byte GUID, used for the generic fallback.
     pub Data: &'a [u8],
     pub Ext: IfrGuidExt<'a>,
 }
 
 fn edk_name_id_if_len2(data: &[u8]) -> Option<u16> {
-    // Old main.rs called edk_name_id(...).unwrap() only inside
-    // `if data.len() == 2`; with exactly two bytes the parse cannot fail, so
-    // this is panic-free and output-identical.
+    // Two-byte input makes edk_name_id parsing infallible; the current non-unwrapping
+    // path preserves output.
     if data.len() == 2 {
         if let Ok((_, id)) = edk_name_id(data) {
             return Some(id);
@@ -2810,8 +2754,8 @@ mod task6_tests {
 
     #[test]
     fn form_candidate_len5_clean_err() {
-        // len_raw = 0x0200_0005: form-package type bits, len = 5.
-        // Old arithmetic: len - 0x04 - 0x01 - 0x02 = 5 - 7 underflows.
+        // This 5-byte form package is shorter than its header, FormSet opcode, and End marker,
+        // so checked subtraction must reject it.
         let data = [0x05, 0x00, 0x00, 0x02, 0x0E];
         assert!(hii_form_package_candidate(&data).is_err(),
             "len 5 must be a clean Err, not an underflow panic (Task 6)");
@@ -2879,8 +2823,7 @@ mod ext_tests {
     #[test]
     fn ext_short_length_is_clean_err_not_panic() {
         // Length smaller than its own headers must be a clean Err, never a panic.
-        // Surplus trailing bytes ensure the CURRENT code would parse Ok (take(l)
-        // succeeds), so this test distinguishes the guard from input exhaustion.
+        // Surplus trailing bytes prove rejection comes from the length guard, not input exhaustion.
         let surplus = [0xAA; 16];
         let mut b1 = vec![0x30, 0x10, 0x02];
         b1.extend_from_slice(&surplus);
@@ -2900,8 +2843,8 @@ mod hardening_tests {
 
     #[test]
     fn sibt_string_map_tolerates_none_data_without_panicking() {
-        // R1-F2 hardening: manually constructed non-End blocks with Data=None
-        // must not panic the consumer (previously block.Data.unwrap() panicked).
+        // Manually constructed non-END blocks with Data=None must not panic consumers;
+        // the centralized empty-payload fallback handles that case.
         let blocks = vec![
             HiiSibtBlock { Type: HiiSibtType::StringScsu, Data: None },
             HiiSibtBlock { Type: HiiSibtType::StringsUcs2, Data: None },
@@ -2918,9 +2861,7 @@ mod hardening_tests {
 
 #[cfg(test)]
 mod endterm_ruling_tests {
-    // Judge ruling 2026-12-28 "a - terminate at end": the SIBT walk terminates
-    // at the first EFI_HII_SIBT_END block (UEFI 2.11 §33.3.6.2 + the in-image
-    // Insyde HiiDatabaseDxe walk). RED watched pre-fix, GREEN after.
+    // The walk stops at the first END block as required by UEFI 2.11 §33.3.6.2.
     use super::*;
 
     fn ucs2_block(ch: u8) -> Vec<u8> {
@@ -2980,8 +2921,7 @@ mod endterm_ruling_tests {
 
     #[test]
     fn walk_degenerate_ext_still_errs() {
-        // The vlab carve pattern (EXT1 Length=0) must still be rejected cleanly —
-        // protects the 6 intended exit-diff classifications.
+        // Zero-length extended blocks are invalid and must return a clean error.
         let mut input = vec![0x30, 0x00, 0x00];
         input.extend_from_slice(&[0u8; 16]);
         assert!(hii_sibt_blocks(&input).is_err());
@@ -2990,11 +2930,8 @@ mod endterm_ruling_tests {
 
 #[cfg(test)]
 mod phantom_ruling_tests {
-    // Judge ruling 2026-12-28 "b - remove phantoms": the UEFI string candidate
-    // helper requires StringInfoOffset == HdrSize (EDK2 generator invariant,
-    // verified on real packages) and a printable-ASCII language (spec CHAR8[]
-    // null-terminated language string) — kills phantoms whose "language" is
-    // string-data mojibake. RED watched pre-fix, GREEN after.
+    // Candidates must have StringInfoOffset == HdrSize and a printable CHAR8 language;
+    // these invariants reject string data masquerading as package metadata.
     use super::*;
 
     fn candidate(lang: &[u8; 5], sio: u32) -> Vec<u8> {

@@ -7,7 +7,6 @@ extern crate nom8;
 use nom8::Parser;
 use std::fmt;
 
-/// Verification-failure error, same helper as uefi_parser's module-1 `verr`.
 fn verr<'a>(input: &'a [u8]) -> nom8::Err<nom8::error::Error<&'a [u8]>> {
     nom8::Err::Error(nom8::error::Error::new(input, nom8::error::ErrorKind::Verify))
 }
@@ -27,7 +26,6 @@ pub fn guid(input: &[u8]) -> nom8::IResult<&[u8], Guid> {
     let (input, d1) = nom8::number::complete::le_u32(input)?;
     let (input, d2) = nom8::number::complete::le_u16(input)?;
     let (input, d3) = nom8::number::complete::le_u16(input)?;
-    // count_fixed macro (u8, le_u8, 8): exactly 8 bytes as [u8; 8]
     let (input, d4s) = nom8::bytes::complete::take(8usize).parse(input)?;
     let mut d4 = [0u8; 8];
     d4.copy_from_slice(d4s);
@@ -99,11 +97,9 @@ impl From<u16> for HiiPackageType {
 pub fn hii_package(input: &[u8]) -> nom8::IResult<&[u8], HiiPackage<'_>> {
     let (input, len) = nom8::number::complete::le_u32(input)?;
     let (input, typ) = nom8::number::complete::le_u16(input)?;
-    // verify!(value!(len), |val| val >= 6)
     if len < 6 {
         return Err(verr(input));
     }
-    // cond_with_error!(len > 6, take!(len - 6))
     let (input, data) = if len > 6 {
         let (i, d) = nom8::bytes::complete::take((len - 6) as usize).parse(input)?;
         (i, Some(d))
@@ -118,7 +114,6 @@ pub fn hii_package(input: &[u8]) -> nom8::IResult<&[u8], HiiPackage<'_>> {
 }
 
 pub fn hii_string_package_candidate(input: &[u8]) -> nom8::IResult<&[u8], &[u8]> {
-    // peek!(helper) >> take!(len)
     let (_, len) = nom8::combinator::peek(hii_string_package_candidate_helper).parse(input)?;
     let (input, dat) = nom8::bytes::complete::take(len).parse(input)?;
     Ok((input, dat))
@@ -127,16 +122,14 @@ pub fn hii_string_package_candidate(input: &[u8]) -> nom8::IResult<&[u8], &[u8]>
 fn hii_string_package_candidate_helper(input: &[u8]) -> nom8::IResult<&[u8], usize> {
     let (input, len) = nom8::number::complete::le_u32(input)?;
     let (input, typ) = nom8::number::complete::le_u16(input)?;
-    // verify!(value!(len), |val| val > 0x06 + 0x20): sane total length
     if len <= 0x06 + 0x20 {
         return Err(verr(input));
     }
-    // verify!(value!(typ), |val| val == 0x02): string package
     if typ != 0x02 {
         return Err(verr(input));
     }
     let (input, _) = nom8::bytes::complete::take((len - 0x06 - 0x02) as usize).parse(input)?;
-    // verify!(le_u16, |val| val == 0): last 2 bytes must be zeroes
+    // The final two bytes must be zero.
     let (input, last) = nom8::number::complete::le_u16(input)?;
     if last != 0 {
         return Err(verr(input));
@@ -152,7 +145,6 @@ pub fn hii_form_package_candidate(input: &[u8]) -> nom8::IResult<&[u8], &[u8]> {
 
 fn hii_form_package_candidate_helper(input: &[u8]) -> nom8::IResult<&[u8], usize> {
     let (input, len) = nom8::number::complete::le_u32(input)?;
-    // verify!(value!(len), |val| val > 0x06)
     if len <= 0x06 {
         return Err(verr(input));
     }
@@ -164,18 +156,14 @@ fn hii_form_package_candidate_helper(input: &[u8]) -> nom8::IResult<&[u8], usize
     if op != 0x0E {
         return Err(verr(input));
     }
-    // Task 4 intended fix (RED: fw_tests form_candidate_len7/len8): the old
-    // nom4 code computed len - 0x06 - 0x01 - 0x02 with only len > 6 verified,
-    // so len 7/8 underflowed (debug panic, release wrap). A form package
-    // shorter than header(6) + FormSet op(1) + EndFormSet(2) cannot be valid
-    // (UEFI 2.11 §33.3.5.2 package Length, §33.3.8.3 op header), so reject
-    // cleanly with checked subtraction.
+    // A form package shorter than its header, FormSet opcode, and EndFormSet marker is
+    // invalid; checked subtraction rejects it without underflow.
     let skip = match len.checked_sub(0x06 + 0x01 + 0x02) {
         Some(v) => v,
         None => return Err(verr(input)),
     };
     let (input, _) = nom8::bytes::complete::take(skip as usize).parse(input)?;
-    // verify!(le_u16, |val| val == 0x020D): last 2 bytes = EndFormSet
+    // The final two bytes must encode EndFormSet (0x020D).
     let (input, last) = nom8::number::complete::le_u16(input)?;
     if last != 0x020D {
         return Err(verr(input));
@@ -197,7 +185,6 @@ pub struct HiiStringPackage {
 }
 
 pub fn ucs2_string(input: &[u8]) -> nom8::IResult<&[u8], Vec<u16>> {
-    // many_till!(le_u16, verify!(le_u16, n == 0)) + map! push of terminator
     let (input, (mut v, n)) = nom8::multi::many_till(
         nom8::number::complete::le_u16,
         nom8::combinator::verify(nom8::number::complete::le_u16, |n: &u16| *n == 0),
@@ -208,7 +195,7 @@ pub fn ucs2_string(input: &[u8]) -> nom8::IResult<&[u8], Vec<u16>> {
 
 pub fn string_ucs2(input: &[u8]) -> nom8::IResult<&[u8], String> {
     let (input, s) = ucs2_string(input)?;
-    // Strip the terminating 0, same value as the nom4 original.
+    // Exclude the terminating zero from the returned string.
     Ok((input, String::from_utf16_lossy(&s[..s.len() - 1]).to_string()))
 }
 
@@ -217,18 +204,12 @@ pub fn hii_string_package(input: &[u8]) -> nom8::IResult<&[u8], HiiStringPackage
     let (input, plno) = nom8::number::complete::le_u32(input)?;
     let (input, nsp) = nom8::number::complete::le_u32(input)?;
     let (input, attr) = nom8::number::complete::le_u32(input)?;
-    // nom 8 count caps its initial Vec capacity at 64 KiB, so an untrusted
-    // huge nsp still fails fast on input exhaustion instead of allocating.
+    // Cap initial allocation so an untrusted string count cannot force a huge up-front
+    // allocation; exhausted input returns an error instead.
     let (input, sp) = nom8::multi::count(nom8::number::complete::le_u32, nsp as usize).parse(input)?;
-    // Judge ruling 2026-12-28 "b - remove phantoms": validate the string
-    // pointers against the sequential layout instead of parsing strings
-    // blindly. Real-data invariant (verify/check_pointer_frame.py: 415/415
-    // real packages; framework arbitration: 16,037/16,048 end exactly at the
-    // package end): ptr[0] == 22+4*nsp package-start-relative (Data starts at
-    // package offset 6, so Data-relative 16+4*nsp) and each pointer advances
-    // by the previous string's consumed bytes (2 per char + 2 terminator).
-    // Phantoms parsed from x86 code / random data have garbage pointers
-    // (e.g. image f2541673… @0x483A44: nsp=3392 read from instruction bytes).
+    // The first string pointer is 22 + 4*nsp from the package start; each later pointer
+    // follows the previous string's consumed bytes. Sequential pointers and a package-
+    // boundary check reject code or random data masquerading as packages.
     let mut strings: Vec<String> = Vec::new();
     let mut expected: u64 = 22 + 4 * nsp as u64; // package-start-relative
     let mut walk = input;
@@ -264,10 +245,8 @@ pub struct IfrOperation<'a> {
     pub OpCode: IfrOpcode,
     pub Length: u8,
     pub Data: Option<&'a [u8]>,
-    /// Judge ruling 2026-12-28 (C refined: "exact, covers everything"): the
-    /// COMPLETE op byte slice exactly as parsed — opcode byte, length byte,
-    /// and payload — captured at parse time. RawData prints must use this,
-    /// never a reconstruction, so the dump is exact by construction.
+    /// RawData uses the complete original op bytes—opcode, length, and payload—so
+    /// diagnostics reproduce the input exactly instead of reconstructing it.
     pub Raw: &'a [u8],
 }
 
@@ -275,11 +254,9 @@ pub fn ifr_operation(input: &[u8]) -> nom8::IResult<&[u8], IfrOperation<'_>> {
     let start = input;
     let (input, opcode) = nom8::number::complete::le_u8(input)?;
     let (input, len) = nom8::number::complete::le_u8(input)?;
-    // verify!(value!(len), |val| val >= 2)
     if len < 2 {
         return Err(verr(input));
     }
-    // cond_with_error!(len > 2, take!((len - 2) as usize))
     let (input, data) = if len > 2 {
         let (i, d) = nom8::bytes::complete::take((len - 2) as usize).parse(input)?;
         (i, Some(d))
@@ -295,7 +272,6 @@ pub fn ifr_operation(input: &[u8]) -> nom8::IResult<&[u8], IfrOperation<'_>> {
 }
 
 pub fn ifr_operations(input: &[u8]) -> nom8::IResult<&[u8], Vec<IfrOperation<'_>>> {
-    // many1!(complete!(ifr_operation))
     let (input, v) = nom8::multi::many1(nom8::combinator::complete(ifr_operation)).parse(input)?;
     Ok((input, v))
 }
@@ -529,13 +505,9 @@ pub struct IfrText {
 }
 
 pub fn ifr_text(input: &[u8]) -> nom8::IResult<&[u8], IfrText> {
-    // Spec layout (Framework HII v0.92): Help u16, Text u16, TextTwo u16,
-    // Flags u8, Key u16. Real firmware also emits a short len-6 variant
-    // carrying only Help+Text (D7, empirically confirmed on 4,386 corpus ops;
-    // judge ruling 2026-12-28 "fix everything"). Fields are read in spec order
-    // and parsing stops at the first field that does not fully fit (prefix
-    // semantics); tail fields default to 0 and are only meaningful when the
-    // consumed byte count covers them (callers check rest length).
+    // Framework HII v0.92 defines Help, Text, TextTwo, Flags, and Key in that order.
+    // Firmware may emit only the Help+Text prefix; defaulted tail fields are meaningful
+    // only when the consumed-byte count covers them.
     let (mut rest, h) = nom8::number::complete::le_u16(input)?;
     let (r, t) = nom8::number::complete::le_u16(rest)?;
     rest = r;
@@ -844,10 +816,8 @@ pub fn ifr_inconsistent_if(input: &[u8]) -> nom8::IResult<&[u8], IfrInconsistent
 //
 //0x12 => IfrOpcode::EqIdVal
 //
-/// `Width` is `Some` when the shipped-firmware layout was used
-/// (qid u16 + width u8 + value u16, op len 7 — 298,226 corpus ops, zero len-6
-/// sightings) and `None` for the draft-spec layout (qid u16 + value u16,
-/// op len 6, never seen in real data).
+/// Shipped: qid u16 + width u8 + value u16 (op len 7); draft: qid u16 + value u16
+/// (op len 6). Width is Some only for the shipped layout.
 #[derive(Debug, PartialEq, Eq)]
 pub struct IfrEqIdVal {
     pub QuestionId: u16,
@@ -869,14 +839,9 @@ fn eqidval_spec(input: &[u8]) -> nom8::IResult<&[u8], (u16, u16)> {
 }
 
 pub fn ifr_eq_id_val(input: &[u8]) -> nom8::IResult<&[u8], IfrEqIdVal> {
-    // Judge ruling 2026-12-28 ("fix everything, make the never-seen stuff
-    // according to the spec"): accept BOTH the shipped-firmware layout (Width
-    // present, confirmed on 298,226 real ops — the pre-fix parser misread the
-    // value in 100% of them) and the draft-spec layout (no Width, never seen
-    // in real data). The layouts consume 5 vs 4 bytes, so exact consumption
-    // disambiguates them; over-long/malformed input falls back to the real
-    // layout with the rest left over (pre-fix leniency), then the spec layout,
-    // then a clean error. No panics on any input.
+    // Exact consumption is tried first to distinguish the shipped and draft layouts.
+    // Compatibility fallbacks may then accept over-long input with a remainder; clean Err
+    // is returned only after every fallback fails.
     if let Ok((rest, (qid, w, val))) = eqidval_real(input) {
         if rest.is_empty() {
             return Ok((rest, IfrEqIdVal {
@@ -913,9 +878,8 @@ pub fn ifr_eq_id_val(input: &[u8]) -> nom8::IResult<&[u8], IfrEqIdVal> {
 //
 //0x13 => IfrOpcode::EqIdId
 //
-/// `Width` is `Some` for the shipped-firmware layout (qid1 u16 + width u8 +
-/// qid2 u16, op len 7 — 5,244 corpus ops) and `None` for the draft-spec layout
-/// (qid1 u16 + qid2 u16, op len 6, never seen in real data).
+/// Shipped: qid1 u16 + width u8 + qid2 u16 (op len 7); draft: qid1 u16 + qid2 u16
+/// (op len 6). Width is Some only for the shipped layout.
 #[derive(Debug, PartialEq, Eq)]
 pub struct IfrEqIdId {
     pub QuestionId1: u16,
@@ -937,8 +901,8 @@ fn eqidid_spec(input: &[u8]) -> nom8::IResult<&[u8], (u16, u16)> {
 }
 
 pub fn ifr_eq_id_id(input: &[u8]) -> nom8::IResult<&[u8], IfrEqIdId> {
-    // Same dual-layout ruling as ifr_eq_id_val: real layout consumes 5 bytes,
-    // spec layout 4; exact consumption disambiguates, then fallbacks.
+    // The shipped layout consumes 5 bytes and the draft layout 4; exact consumption
+    // distinguishes them before the fallback chain.
     if let Ok((rest, (qid1, w, qid2))) = eqidid_real(input) {
         if rest.is_empty() {
             return Ok((rest, IfrEqIdId {
@@ -975,10 +939,9 @@ pub fn ifr_eq_id_id(input: &[u8]) -> nom8::IResult<&[u8], IfrEqIdId> {
 //
 //0x14 => IfrOpcode::EqIdList
 //
-/// `Width` is `Some` for the shipped-firmware layout (qid u16 + width u8 +
-/// listlen u16 + values, consumes 5+2N bytes = odd — 15,869+560 corpus ops,
-/// all odd op lengths) and `None` for the draft-spec layout (qid u16 +
-/// listlen u16 + values, consumes 4+2N = even, never seen in real data).
+/// Shipped data: qid u16 + width u8 + listlen u16 + values (5+2N bytes, odd);
+/// draft data: qid u16 + listlen u16 + values (4+2N bytes, even).
+/// Width is Some only for the shipped layout.
 #[derive(Debug, PartialEq, Eq)]
 pub struct IfrEqIdList {
     pub QuestionId: u16,
@@ -1003,11 +966,8 @@ fn eqidlist_spec(input: &[u8]) -> nom8::IResult<&[u8], (u16, u16, Vec<u16>)> {
 }
 
 pub fn ifr_eq_id_list(input: &[u8]) -> nom8::IResult<&[u8], IfrEqIdList> {
-    // Judge ruling 2026-12-28: accept both layouts. The real layout consumes
-    // 5+2N bytes (odd) and the spec layout 4+2N (even), so at most one can
-    // consume the input exactly — exact consumption disambiguates; then the
-    // same fallback chain as ifr_eq_id_val. Op data is at most 253 bytes
-    // (u8 Length), so the count parsers are always bounded.
+    // Exact consumption distinguishes the layouts before the shared fallback chain;
+    // the u8 Length bound also keeps count parsing bounded.
     if let Ok((rest, (qid, w, len, l))) = eqidlist_real(input) {
         if rest.is_empty() {
             return Ok((rest, IfrEqIdList {
@@ -1414,18 +1374,14 @@ pub fn ifr_var_store_select_pair(input: &[u8]) -> nom8::IResult<&[u8], IfrVarSto
 //0xFE => IfrOpcode::Oem
 //0xFF => IfrOpcode::NvAccessCommand
 
-// Phase 1: framework string map + language detection moved out of main.rs
 pub fn string_map_and_language(pkg: &HiiStringPackage) -> (HashMap<u16, String>, String) {
     let mut string_id_map = HashMap::new(); // Map of StringIds to strings
     let mut language = String::from("Invalid");
-    // EFI_STRING_ID is UINT16 (UEFI 2.11) and StringIdCurrent wraps as in EDK2.
-    // Judge ruling ("as the spec mandates", panel R1 note): make that UINT16 wrap
-    // explicit with a wrapping counter instead of an implicit `index as u16` cast.
-    // Numerically identical for every input; packages beyond 65,535 strings are
-    // outside the spec's representable id space, so ids alias by design of the type.
+    // EFI_STRING_ID is UINT16 (UEFI 2.11), so the index wraps modulo 65,536.
+    // Explicit wrapping matches EDK2 and is numerically identical to the previous cast.
     let mut current_string_index: u16 = 0;
     for (index, string) in pkg.Strings.iter().enumerate() {
-        // This will always work in a properly formatted string package
+        // Indexing is valid only when the package's string pointers satisfy the format invariant.
         if pkg.StringPointers[index]
             == pkg.LanguageNameStringOffset
         {
@@ -1439,7 +1395,8 @@ pub fn string_map_and_language(pkg: &HiiStringPackage) -> (HashMap<u16, String>,
     (string_id_map, language)
 }
 
-/// Task 3 ruling: same helper as uefi_parser's IfrOperation::data_or_empty, for the framework type.
+/// Provide centralized, panic-free access to operation data, using an empty slice
+/// when Data is None.
 impl<'a> IfrOperation<'a> {
     pub fn data_or_empty(&self) -> &'a [u8] {
         self.Data.unwrap_or(&[])
@@ -1464,8 +1421,8 @@ mod fw_tests {
 
     #[test]
     fn huge_nsp_string_package_is_rejected_cleanly() {
-        // nsp = 0xFFFFFFFF with almost no input: fast, clean Err — no giant
-        // pre-allocation, no panic, no hang (nom 8 count caps initial capacity).
+        // An untrusted huge string count must fail on input exhaustion without a large
+        // allocation, panic, or hang.
         let mut data = vec![0x00; 8]; // lnso + plno
         data.extend_from_slice(&[0xff, 0xff, 0xff, 0xff]); // nsp = 0xFFFFFFFF
         data.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // attr
@@ -1475,8 +1432,8 @@ mod fw_tests {
 
     #[test]
     fn form_candidate_len7_clean_err() {
-        // len=7: header(6)+FormSet(1) leaves nothing for EndFormSet(2).
-        // Old code: len - 6 - 1 - 2 underflowed (debug panic / release wrap).
+        // A 7-byte package leaves no room for EndFormSet after the header and FormSet opcode,
+        // so it must be rejected without underflow.
         let data = [0x07, 0x00, 0x00, 0x00, 0x03, 0x00, 0x0E];
         assert!(hii_form_package_candidate(&data).is_err(),
             "len 7 must be a clean Err, not an underflow panic");
@@ -1506,9 +1463,8 @@ mod string_id_wrap_tests {
 
     #[test]
     fn string_ids_wrap_explicitly_as_uint16() {
-        // EFI_STRING_ID is UINT16 (UEFI 2.11); StringIdCurrent wraps as in EDK2.
-        // Characterization test: must pass both before and after the explicit-wrap
-        // hardening, proving the change is behavior-identical to the old `as u16` cast.
+        // String IDs wrap as UINT16, matching EDK2 and the previous cast; this test pins
+        // that equivalence.
         let n = 65_537usize;
         let pkg = HiiStringPackage {
             LanguageNameStringOffset: 0,
@@ -1535,18 +1491,14 @@ mod string_id_wrap_tests {
     }
 }
 
-// 2026-12-28 real-firmware layout tests (D6/D7 fixes, judge ruling "fix everything").
-// Evidence: verify/framework-spec-crosscheck.md — corpus arbitration over 7,184
-// validated form packages (~500K ops). Phase-1 tests reference only the pre-fix
-// API so they compile before the fix; Width assertions are added with the fix.
 #[cfg(test)]
 mod real_layout_tests {
     use super::*;
 
     #[test]
     fn eqidval_real_layout_value_is_correct() {
-        // Real firmware layout (298,226 corpus ops, all op len 7):
-        // qid u16 + width u8 + value u16. qid=0x1234, width=1, value=0x5678.
+        // Shipped layout (op len 7): qid u16 + width u8 + value u16;
+        // qid=0x1234, width=1, value=0x5678.
         let data = [0x34, 0x12, 0x01, 0x78, 0x56];
         let (rest, op) = ifr_eq_id_val(&data).expect("real-layout EqIdVal must parse");
         assert!(rest.is_empty());
@@ -1557,8 +1509,8 @@ mod real_layout_tests {
 
     #[test]
     fn eqidid_real_layout_qid2_is_correct() {
-        // Real firmware layout (5,244 corpus ops, all op len 7):
-        // qid1 u16 + width u8 + qid2 u16. qid1=1, width=2, qid2=0x1234.
+        // Shipped layout (op len 7): qid1 u16 + width u8 + qid2 u16;
+        // qid1=1, width=2, qid2=0x1234.
         let data = [0x01, 0x00, 0x02, 0x34, 0x12];
         let (rest, op) = ifr_eq_id_id(&data).expect("real-layout EqIdId must parse");
         assert!(rest.is_empty());
@@ -1569,7 +1521,7 @@ mod real_layout_tests {
 
     #[test]
     fn eqidval_spec_layout_len4_parses() {
-        // Draft-spec layout (never seen in real data): qid u16 + value u16 (op len 6).
+        // Draft layout (op len 6): qid u16 + value u16 (no width byte).
         let data = [0x07, 0x00, 0x11, 0x11];
         let (rest, op) = ifr_eq_id_val(&data).expect("spec-layout EqIdVal must parse");
         assert!(rest.is_empty());
@@ -1591,8 +1543,8 @@ mod real_layout_tests {
 
     #[test]
     fn eqidlist_real_layout_parses() {
-        // Real layout (15,869+560 corpus ops, all odd op len = 7+2N):
-        // qid=7, width=2, count=1, values=[0x1111]; op len 9.
+        // Shipped layout (op len 7+2N, odd): qid u16 + width u8 + listlen u16 + values;
+        // qid=7, width=2, count=1, values=[0x1111].
         let data = [0x07, 0x00, 0x02, 0x01, 0x00, 0x11, 0x11];
         let (rest, op) = ifr_eq_id_list(&data).expect("real-layout EqIdList must parse");
         assert!(rest.is_empty());
@@ -1604,8 +1556,8 @@ mod real_layout_tests {
 
     #[test]
     fn eqidlist_spec_layout_parses() {
-        // Draft-spec layout (never seen in real data): qid u16 + listlen u16 + values,
-        // no width; op len 6+2N (even). qid=7, count=2, values=[0x1111,0x2222].
+        // Draft layout (op len 6+2N, even): qid u16 + listlen u16 + values (no width byte);
+        // qid=7, count=2, values=[0x1111, 0x2222].
         let data = [0x07, 0x00, 0x02, 0x00, 0x11, 0x11, 0x22, 0x22];
         let (rest, op) = ifr_eq_id_list(&data).expect("spec-layout EqIdList must parse");
         assert!(rest.is_empty());
@@ -1617,8 +1569,7 @@ mod real_layout_tests {
 
     #[test]
     fn text_len6_short_variant_parses_help_and_text() {
-        // Real firmware short Text variant (4,386 corpus ops, D7): Help u16 + Text u16
-        // only (prefix of the spec TEXT layout Help,Text,TextTwo,Flags,Key).
+        // Short Text variant: Help u16 + Text u16 only, a prefix of the full layout.
         let data = [0x01, 0x00, 0x02, 0x00];
         let (rest, op) = ifr_text(&data).expect("len-6 Text must parse (D7)");
         assert!(rest.is_empty());
@@ -1631,7 +1582,7 @@ mod real_layout_tests {
 
     #[test]
     fn text_len11_full_layout_characterization() {
-        // help=1, text=2, texttwo=3, flags=0x04, key=0x0506 (68,078 corpus ops).
+        // Full Text layout: help=1, text=2, texttwo=3, flags=0x04, key=0x0506.
         let data = [0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x06, 0x05];
         let (rest, op) = ifr_text(&data).expect("full Text must parse");
         assert!(rest.is_empty());
@@ -1650,8 +1601,8 @@ mod real_layout_tests {
 
     #[test]
     fn header_only_ops_parse_cleanly() {
-        // Never seen in real data; Framework HII spec v0.92/v0.9 define only the
-        // opcodes (no bodies) and the C++ original treats them header-only.
+        // Framework HII v0.92/v0.9 defines no bodies for these opcodes; header-only parsing
+        // preserves compatibility with the established C++ framework behavior.
         for (byte, expect) in [
             (0x04u8, IfrOpcode::Graphic),
             (0x2B, IfrOpcode::OemDefined),
@@ -1668,10 +1619,8 @@ mod real_layout_tests {
 
     #[test]
     fn rare_ops_characterization() {
-        // Layouts confirmed by real-data op lengths (crosscheck report §3) and the
-        // C++ original structs; Framework HII spec v0.92 defines the VarStoreSelectPair
-        // struct (VarId + SecondaryVarId) explicitly.
-        // RestoreDefaults len 11 (3 corpus ops): formid+prompt+help+flags+key.
+        // VarStoreSelectPair: VarId + SecondaryVarId (Framework HII v0.92).
+        // RestoreDefaults (len 11): formid + prompt + help + flags + key.
         let d = [0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x06, 0x05];
         let (rest, op) = ifr_restore_defaults(&d).expect("RestoreDefaults len 11");
         assert!(rest.is_empty());
@@ -1680,20 +1629,20 @@ mod real_layout_tests {
         assert_eq!(op.HelpStringId, 3);
         assert_eq!(op.Flags, 4);
         assert_eq!(op.Key, 0x0506);
-        // Inventory len 8 (3 corpus ops): help+text+texttwo.
+        // Inventory (len 8): help + text + texttwo.
         let d = [0x01, 0x00, 0x02, 0x00, 0x03, 0x00];
         let (rest, op) = ifr_inventory(&d).expect("Inventory len 8");
         assert!(rest.is_empty());
         assert_eq!(op.HelpStringId, 1);
         assert_eq!(op.TextStringId, 2);
         assert_eq!(op.TextTwoStringId, 3);
-        // VarStoreSelectPair len 6 (254 corpus ops; spec v0.92 struct).
+        // VarStoreSelectPair (len 6): VarId + SecondaryVarId (Framework HII v0.92).
         let d = [0x01, 0x00, 0x02, 0x00];
         let (rest, op) = ifr_var_store_select_pair(&d).expect("VarStoreSelectPair len 6");
         assert!(rest.is_empty());
         assert_eq!(op.VarStoreId, 1);
         assert_eq!(op.SecondaryVarStoreId, 2);
-        // VarStore with ASCII name: guid(16)+varid(2)+size(2)+name+NUL (corpus lens 28-44).
+        // VarStore: guid(16) + varid(2) + size(2) + name + NUL.
         let mut d = vec![0u8; 16];
         d.extend_from_slice(&[0x01, 0x00, 0x10, 0x00]); // varid=1, size=0x10
         d.extend_from_slice(b"SysSetup\x00");
@@ -1702,13 +1651,13 @@ mod real_layout_tests {
         assert_eq!(op.VarStoreId, 1);
         assert_eq!(op.Size, 0x10);
         assert_eq!(op.Name, "SysSetup");
-        // EqVarVal len 6 (47,075 corpus ops).
+        // EqVarVal layout length: 6 bytes.
         let d = [0x01, 0x00, 0x02, 0x00];
         let (rest, op) = ifr_eq_var_val(&d).expect("EqVarVal len 6");
         assert!(rest.is_empty());
         assert_eq!(op.VariableId, 1);
         assert_eq!(op.Value, 2);
-        // OrderedList len 9 (1,852 corpus ops): qid+maxentries+prompt+help.
+        // OrderedList (len 9): qid + maxentries + prompt + help.
         let d = [0x01, 0x00, 0x08, 0x02, 0x00, 0x03, 0x00];
         let (rest, op) = ifr_ordered_list(&d).expect("OrderedList len 9");
         assert!(rest.is_empty());
@@ -1716,7 +1665,7 @@ mod real_layout_tests {
         assert_eq!(op.MaxEntries, 8);
         assert_eq!(op.PromptStringId, 2);
         assert_eq!(op.HelpStringId, 3);
-        // Label len 4, Banner len 7, Hidden len 6, SaveDefaults len 11 (12 corpus ops).
+        // Layout lengths: Label 4, Banner 7, Hidden 6, SaveDefaults 11.
         let d = [0x05, 0x00];
         let (rest, op) = ifr_label(&d).expect("Label len 4");
         assert!(rest.is_empty());
@@ -1745,13 +1694,9 @@ mod real_layout_tests {
 
 #[cfg(test)]
 mod phantom_ruling_tests {
-    // Judge ruling 2026-12-28 "b - remove phantoms": framework string packages
-    // must have sequential string pointers (real-data invariant verified on
-    // 415/415 real packages by verify/check_pointer_frame.py: ptr[0] ==
-    // 22+4*nsp package-relative, each pointer advancing by 2*chars+2) and the
-    // parse must end at the package end (empty or zero-padding rest). Kills
-    // phantoms parsed from x86 code / random data. RED watched pre-fix, GREEN
-    // after.
+    // Framework packages require sequential string pointers and a parse ending at the
+    // package boundary (empty or zero padding). These invariants reject code or random
+    // data masquerading as packages.
     use super::*;
 
     fn pkg(nsp: u32, pointers: &[u32], strings: &[&str], tail: &[u8]) -> Vec<u8> {
@@ -1795,8 +1740,8 @@ mod phantom_ruling_tests {
 
     #[test]
     fn rejects_code_like_phantom() {
-        // Mimics the x86-code phantom (image f2541673… @0x483A44): nsp read from
-        // instruction bytes, pointers are code bytes far outside any package.
+        // Code-like data can produce out-of-range string pointers;
+        // sequential-pointer validation rejects it.
         let data = pkg(2, &[0x8b484024, 0x00a02484], &["A", "BC"], &[0x90; 32]);
         assert!(hii_string_package(&data).is_err());
     }

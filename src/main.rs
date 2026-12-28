@@ -52,20 +52,9 @@ fn uefi_find_string_and_form_packages(data: &[u8]) -> (Vec<StringPackage>, Vec<F
                     let string_id_map: HashMap<u16, String>; // Map of StringIds to strings
 
                     // Parse SIBT blocks
-                    // Judge ruling 2026-12-28 (item 3a, "fix all that"): advance by
-                    // the WALKED length (header + consumed SIBT bytes) instead of the
-                    // declared candidate length. The walk proves a prefix is a
-                    // coherent SIBT block sequence; everything after it is unproven
-                    // and gets rescanned, which un-shadows real packages hiding in
-                    // un-walked tails (measured: pure declared-length skip-ahead
-                    // shadowed real language-family packages behind accepted
-                    // candidates with oversized declared lengths; pure i += 1
-                    // unleashes a phantom flood from string data matching the weak
-                    // candidate signature — verify/variant-impact-report.md).
-                    // Walked string data stays skipped, so the phantom class is
-                    // still suppressed. TDD: verify/sandbox/a/b/inputs/
-                    // skipwalk_nested.bin (RED: current misses package B at 0x140;
-                    // GREEN: found).
+                    // Advance by the validated SIBT length so scanning resumes at the first unvalidated byte.
+                    // Declared lengths can hide later valid packages, while byte-wise scanning can accept
+                    // string data as false packages; walked string data remains skipped.
                     if let Ok((walk_rest, sibt_blocks)) = uefi_parser::hii_sibt_blocks(string_package.Data)
                     {
                         string_id_map = uefi_parser::sibt_string_map(&sibt_blocks);
@@ -478,10 +467,8 @@ fn uefi_find_string_and_form_packages(data: &[u8]) -> (Vec<StringPackage>, Vec<F
                                 if let Ok((_, parsed)) =
                                     uefi_parser::ifr_guid_parsed(operation.data_or_empty())
                                 {
-                                    // Dispatch moved to uefi_parser::ifr_guid_parsed
-                                    // (Cluster D); only string-id collection remains here.
-                                    // Old semantics: only Banner.TitleId and VarEqName
-                                    // name_id (Data.len() == 2) were ever pushed.
+                                    // Only Banner.TitleId and a two-byte VarEqName name_id contribute string IDs;
+                                    // other extended ops retain their raw fallback.
                                     match parsed.Ext {
                                         uefi_parser::IfrGuidExt::Edk2Banner(banner) => {
                                             string_ids.push(banner.TitleId);
@@ -568,11 +555,9 @@ fn uefi_find_string_and_form_packages(data: &[u8]) -> (Vec<StringPackage>, Vec<F
     (result_strings, result_forms)
 }
 
-/// Sanitize a firmware-controlled output-filename component (the HII language
-/// string). Path separators and control characters are replaced with '_', so
-/// extraction can never write outside the output directory and cannot panic
-/// on un-creatable names (trav_slash/trav_dots fixtures). Every other character
-/// is preserved, so output names for well-formed images are unchanged.
+/// Replace path separators and control characters in firmware-controlled filename
+/// components so they cannot escape the output directory. Other characters are
+/// preserved, so well-formed image names remain unchanged.
 fn sanitize_filename_component(s: &str) -> String {
     s.chars()
         .map(|c| match c {
@@ -1776,8 +1761,6 @@ fn uefi_ifr_extract(
                             uefi_parser::IfrOpcode::Guid => {
                                 match uefi_parser::ifr_guid_parsed(operation.data_or_empty()) {
                                     Ok((_, parsed)) => {
-                                        // Dispatch moved to uefi_parser::ifr_guid_parsed
-                                        // (Cluster D); only formatting remains here.
                                         let uefi_parser::IfrGuidParsed {
                                             Guid: guid,
                                             Data: data,
@@ -2046,9 +2029,8 @@ fn framework_find_string_and_form_packages(data: &[u8]) -> (Vec<StringPackage>, 
                                 if let Ok((rest, text)) =
                                     framework_parser::ifr_text(operation.data_or_empty())
                                 {
-                                    // D7: only push fields the short len-6 variant
-                                    // actually carried (prefix semantics); the
-                                    // defaulted tail must not pollute min/max ids.
+                                    // Only fields present in the short Text variant may contribute IDs; defaulted tail
+                                    // fields must not affect min/max IDs.
                                     let consumed = operation.data_or_empty().len() - rest.len();
                                     string_ids.push(text.HelpStringId);
                                     string_ids.push(text.TextStringId);
@@ -2364,9 +2346,8 @@ fn framework_ifr_extract(
                             framework_parser::IfrOpcode::Text => {
                                 match framework_parser::ifr_text(operation.data_or_empty()) {
                                     Ok((rest, txt)) => {
-                                        // D7: print only the fields the op actually
-                                        // carried (prefix semantics); full len-11 ops
-                                        // produce byte-identical output to before.
+                                        // Short variants print only fields present in the input; full-length ops retain
+                                        // their previous output.
                                         let consumed = operation.data_or_empty().len() - rest.len();
                                         write!(&mut text, "Text: \"{}\"",
                                             strings_map.get(&txt.TextStringId).unwrap_or(&String::from("InvalidId"))
@@ -2393,9 +2374,7 @@ fn framework_ifr_extract(
                                     }
                                 }
                             }
-                            //0x04: Graphic, should be unused — raw bytes covered by
-                            // verbose mode; normal modes print RawData only for
-                            // unknown/suspected-structure ops (judge ruling 2026-12-28)
+                            //0x04: Graphic — no normal-mode formatter; verbose mode retains the raw bytes.
                             framework_parser::IfrOpcode::Graphic => {}
                             //0x05: OneOf
                             framework_parser::IfrOpcode::OneOf => {
@@ -2623,8 +2602,8 @@ fn framework_ifr_extract(
                             framework_parser::IfrOpcode::EqIdVal => {
                                 match framework_parser::ifr_eq_id_val(operation.data_or_empty()) {
                                     Ok((_, eqidval)) => {
-                                        // D6: print Width only when the real
-                                        // shipped-firmware layout was used.
+                                        // Print Width only when the shipped-firmware layout supplied it; the draft layout
+                                        // has no such field.
                                         write!(&mut text, "QuestionId: 0x{:X}", eqidval.QuestionId)
                                             .unwrap();
                                         if let Some(w) = eqidval.Width {
@@ -2970,13 +2949,8 @@ fn framework_ifr_extract(
                                     }
                                 }
                             }
-                            //0x27: True — judge ruling 2026-12-28 (C final scope):
-                            // raw bytes for these undefined-layout ops are covered
-                            // by VERBOSE mode ("add raw bytes to all opcodes", usage
-                            // string); normal modes print RawData only for
-                            // unknown/suspected-structure ops (Unknown arm +
-                            // parse-error fallbacks), using the exact full op bytes
-                            // captured in operation.Raw.
+                            //0x27: True — undefined-layout ops have no normal-mode formatter. Verbose mode
+                            // preserves their exact input bytes; normal modes show RawData only for unknown/error ops.
                             framework_parser::IfrOpcode::True => {}
                             //0x28: False
                             framework_parser::IfrOpcode::False => {}
@@ -3379,9 +3353,8 @@ Usage: ifrextractor file.bin list - list all string and form packages in the inp
                 }
             };
             if form_package_num > framework_forms.len() - 1 {
-                // Authorized remediator fix: was uefi_forms.len() - 1 (wrong
-                // variable; underflowed when the UEFI vecs are empty, which is
-                // the normal case for framework-only images).
+                // Use the framework form count for this check; using the UEFI count can underflow
+                // for framework-only images.
                 println!("Provided form_package_number argument {} is out of range [0..{}]", form_package_num, framework_forms.len() - 1);
                 std::process::exit(4);
             }
