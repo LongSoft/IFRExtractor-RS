@@ -1,9 +1,9 @@
 #![allow(non_snake_case)]
 #![allow(deprecated)]
+use std::collections::HashMap;
 
-extern crate nom;
+extern crate nom8;
 
-use nom::{le_u16, le_u32, le_u64, le_u8, rest, IResult};
 use std::fmt;
 
 //
@@ -17,20 +17,20 @@ pub struct Guid {
     pub data4: [u8; 8],
 }
 
-pub fn guid(input: &[u8]) -> IResult<&[u8], Guid> {
-    do_parse!(
-        input,
-        d1: le_u32
-            >> d2: le_u16
-            >> d3: le_u16
-            >> d4: count_fixed!(u8, le_u8, 8)
-            >> (Guid {
-                data1: d1,
-                data2: d2,
-                data3: d3,
-                data4: d4,
-            })
-    )
+pub fn guid(input: &[u8]) -> nom8::IResult<&[u8], Guid> {
+    let (input, d1) = nom8::number::complete::le_u32(input)?;
+    let (input, d2) = nom8::number::complete::le_u16(input)?;
+    let (input, d3) = nom8::number::complete::le_u16(input)?;
+    // count_fixed!(u8, le_u8, 8): exactly 8 bytes as [u8; 8]
+    let (input, d4s) = nom8::bytes::complete::take(8usize).parse(input)?;
+    let mut d4 = [0u8; 8];
+    d4.copy_from_slice(d4s);
+    Ok((input, Guid {
+        data1: d1,
+        data2: d2,
+        data3: d3,
+        data4: d4,
+    }))
 }
 
 impl fmt::Display for Guid {
@@ -96,64 +96,122 @@ impl From<u8> for HiiPackageType {
     }
 }
 
-pub fn hii_package(input: &[u8]) -> IResult<&[u8], HiiPackage<'_>> {
-    do_parse!(
-        input,
-        len_raw: le_u32
-            >> len: verify!(value!(len_raw & 0xFFFFFF), |val: u32| val >= 4)
-            >> typ: value!(((len_raw & 0xFF000000) >> 24) as u8)
-            >> data: cond_with_error!(len > 4, take!(len - 4))
-            >> (HiiPackage {
-                Length: len,
-                Type: HiiPackageType::from(typ),
-                Data: data,
-            })
-    )
+// Phase 2 module 1: package headers + string-package chain, ported to nom 8.
+// Faithful port: same Ok/Err outcomes as the nom 4 originals; only error
+// positions may differ. `use` items are module-level and valid mid-file.
+use nom8::Parser;
+
+fn verr<'a>(input: &'a [u8]) -> nom8::Err<nom8::error::Error<&'a [u8]>> {
+    nom8::Err::Error(nom8::error::Error::new(input, nom8::error::ErrorKind::Verify))
 }
 
-pub fn hii_string_package_candidate(input: &[u8]) -> IResult<&[u8], &[u8]> {
-    do_parse!(
-        input,
-        len: peek!(hii_string_package_candidate_helper) >> dat: take!(len) >> (dat)
-    )
+pub fn hii_package(input: &[u8]) -> nom8::IResult<&[u8], HiiPackage<'_>> {
+    let (input, len_raw) = nom8::number::complete::le_u32(input)?;
+    let len = len_raw & 0x00FF_FFFF;
+    if len < 4 {
+        return Err(verr(input));
+    }
+    let typ = ((len_raw & 0xFF00_0000) >> 24) as u8;
+    let (input, data) = if len > 4 {
+        let (i, d) = nom8::bytes::complete::take((len - 4) as usize).parse(input)?;
+        (i, Some(d))
+    } else {
+        (input, None)
+    };
+    Ok((input, HiiPackage {
+        Length: len,
+        Type: HiiPackageType::from(typ),
+        Data: data,
+    }))
 }
 
-fn hii_string_package_candidate_helper(input: &[u8]) -> IResult<&[u8], usize> {
-    do_parse!(
-        input,
-        len_raw: le_u32 >>
-        len: verify!(value!(len_raw & 0x00FFFFFF), |val: u32| val > 0x04 + 0x34) >> // Total length of the package is sane
-        verify!(value!(len_raw & 0xFF000000), |val: u32| val == 0x04000000) >> // Package type is 0x04 
-        verify!(le_u32, |val: u32| val == 0x34) >> // Header size is 0x34
-        take!(len - 0x04 - 0x04 - 0x02) >> // Skip the rest up to the last 2 bytes
-        verify!(le_u16, |val: u16| val == 0) >> // Last 2 bytes must be zeroes
-        ( len as usize )
-    )
+pub fn hii_string_package_candidate(input: &[u8]) -> nom8::IResult<&[u8], &[u8]> {
+    let (_, len) = nom8::combinator::peek(hii_string_package_candidate_helper).parse(input)?;
+    nom8::bytes::complete::take(len).parse(input)
 }
 
-pub fn hii_form_package_candidate(input: &[u8]) -> IResult<&[u8], &[u8]> {
-    do_parse!(
-        input,
-        len: peek!(hii_form_package_candidate_helper) >> dat: take!(len) >> (dat)
-    )
+fn hii_string_package_candidate_helper(input: &[u8]) -> nom8::IResult<&[u8], usize> {
+    let (input, len_raw) = nom8::number::complete::le_u32(input)?;
+    let len = len_raw & 0x00FF_FFFF;
+    if len <= 0x04 + 0x34 {
+        return Err(verr(input));
+    }
+    if len_raw & 0xFF00_0000 != 0x0400_0000 {
+        return Err(verr(input));
+    }
+    let (input, hs) = nom8::number::complete::le_u32(input)?;
+    if hs != 0x34 {
+        return Err(verr(input));
+    }
+    // Judge ruling 2026-12-28 "b - remove phantoms": StringInfoOffset must
+    // equal HdrSize (EDK2 generator invariant; verified on real packages —
+    // verify/check_pointer_frame.py and the framework arbitration found every
+    // real package with sio == hs == 0x34).
+    let (input, sio) = nom8::number::complete::le_u32(input)?;
+    if sio != hs {
+        return Err(verr(input));
+    }
+    // …and the language bytes must be printable ASCII (spec: CHAR8[]
+    // null-terminated language string). This kills the phantom class whose
+    // "language" is string-data mojibake (CJK UCS2 content matching the old
+    // weak signature — verify/scan-loop-skipwalk-evidence.md).
+    let (input, _lw) = nom8::bytes::complete::take(32usize).parse(input)?; // LanguageWindow[16]
+    let (input, _ln) = nom8::number::complete::le_u16(input)?; // LanguageName
+    let lang_len = (hs - 0x2F) as usize; // hs == 0x34 verified above
+    let (input, lang) = nom8::bytes::complete::take(lang_len).parse(input)?;
+    if !lang.iter().all(|&b| (0x20..=0x7Eu8).contains(&b)) {
+        return Err(verr(input));
+    }
+    // Reposition to len-2 for the existing tail check (currently at
+    // 46 + lang_len from the candidate start).
+    let skip = match len.checked_sub(2 + 46 + lang_len as u32) {
+        Some(v) => v as usize,
+        None => return Err(verr(input)),
+    };
+    let (input, _) = nom8::bytes::complete::take(skip).parse(input)?;
+    let (input, tail) = nom8::number::complete::le_u16(input)?;
+    if tail != 0 {
+        return Err(verr(input));
+    }
+    Ok((input, len as usize))
 }
 
-fn hii_form_package_candidate_helper(input: &[u8]) -> IResult<&[u8], usize> {
-    do_parse!(
-        input,
-        len_raw: le_u32 >>
-        len: verify!(value!(len_raw & 0x00FFFFFF), |val: u32| val > 0x4) >> // Total length of the package is sane
-        verify!(value!(len_raw & 0xFF000000), |val: u32| val == 0x02000000) >> // Package type is 0x02 
-        verify!(le_u8, |val: u8| val == 0x0E) >> // Must start with IfrOpCode::FormSet
-        take!(len - 0x04 - 0x01 - 0x02) >> // Skip the rest up to the last 2 bytes
-        verify!(le_u16, |val: u16| val == 0x0229) >> // Last 2 bytes must be IfrOpCode::End
-        ( len as usize )
-    )
+pub fn hii_form_package_candidate(input: &[u8]) -> nom8::IResult<&[u8], &[u8]> {
+    let (_, len) = nom8::combinator::peek(hii_form_package_candidate_helper).parse(input)?;
+    nom8::bytes::complete::take(len).parse(input)
 }
 
-//
-// HII string package
-//
+fn hii_form_package_candidate_helper(input: &[u8]) -> nom8::IResult<&[u8], usize> {
+    let (input, len_raw) = nom8::number::complete::le_u32(input)?;
+    let len = len_raw & 0x00FF_FFFF;
+    if len <= 0x4 {
+        return Err(verr(input));
+    }
+    if len_raw & 0xFF00_0000 != 0x0200_0000 {
+        return Err(verr(input));
+    }
+    let (input, op) = nom8::number::complete::le_u8(input)?;
+    if op != 0x0E {
+        return Err(verr(input));
+    }
+    // Task 6 fix (RED: task6_tests form_candidate_len5/len6): checked
+    // subtraction. The old arithmetic verified only len > 4, so len 5/6
+    // underflowed (debug panic / release wrap, finding 2). A form package
+    // shorter than header(4) + FormSet op(1) + End(2) cannot be valid
+    // (UEFI 2.11 §33.3.5.2 package Length, §33.3.8.3 op header), so reject
+    // cleanly. Release behavior is unchanged (wrap already yielded clean Err).
+    let skip = match len.checked_sub(0x04 + 0x01 + 0x02) {
+        Some(v) => v,
+        None => return Err(verr(input)),
+    };
+    let (input, _) = nom8::bytes::complete::take(skip as usize).parse(input)?;
+    let (input, tail) = nom8::number::complete::le_u16(input)?;
+    if tail != 0x0229 {
+        return Err(verr(input));
+    }
+    Ok((input, len as usize))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct HiiStringPackage<'a> {
     pub HdrSize: u32,
@@ -164,26 +222,31 @@ pub struct HiiStringPackage<'a> {
     pub Data: &'a [u8],
 }
 
-pub fn hii_string_package(input: &[u8]) -> IResult<&[u8], HiiStringPackage<'_>> {
-    do_parse!(
-        input,
-        hs  : verify!(le_u32, |val: u32| val == 0x34) >>
-        sio : le_u32 >>
-        lw  : count_fixed!(u16, le_u16, 16) >>
-        ln  : le_u16 >>
-        lg  : take!(hs - 0x2F) >>
-              take!(1) >> // Skip terminating zero 
-        d   : rest >>
-        ( HiiStringPackage {
-            HdrSize : hs,
-            StringInfoOffset : sio,
-            LanguageWindow : lw,
-            LanguageName : ln,
-            Language : String::from_utf8_lossy(lg).to_string(),
-            Data : d,
-            }
-        )
-    )
+use std::convert::TryInto;
+
+pub fn hii_string_package(input: &[u8]) -> nom8::IResult<&[u8], HiiStringPackage<'_>> {
+    let (input, hs) = nom8::number::complete::le_u32(input)?;
+    if hs != 0x34 {
+        return Err(verr(input));
+    }
+    let (input, sio) = nom8::number::complete::le_u32(input)?;
+    let (input, lw_vec) = nom8::multi::count(nom8::number::complete::le_u16, 16).parse(input)?;
+    let lw: [u16; 16] = match lw_vec.try_into() {
+        Ok(v) => v,
+        Err(_) => return Err(verr(input)),
+    };
+    let (input, ln) = nom8::number::complete::le_u16(input)?;
+    let (input, lg) = nom8::bytes::complete::take((hs - 0x2F) as usize).parse(input)?;
+    let (input, _) = nom8::bytes::complete::take(1usize).parse(input)?;
+    let d = input;
+    Ok((&d[d.len()..], HiiStringPackage {
+        HdrSize: hs,
+        StringInfoOffset: sio,
+        LanguageWindow: lw,
+        LanguageName: ln,
+        Language: String::from_utf8_lossy(lg).to_string(),
+        Data: d,
+    }))
 }
 
 #[derive(Debug, Eq, PartialEq, Copy, Clone)]
@@ -235,163 +298,175 @@ pub struct HiiSibtBlock<'a> {
     pub Data: Option<&'a [u8]>,
 }
 
-pub fn hii_sibt_blocks(input: &[u8]) -> IResult<&[u8], Vec<HiiSibtBlock<'_>>> {
-    do_parse!(input, v: many1!(complete!(hii_sibt_block)) >> (v))
+impl<'a> HiiSibtBlock<'a> {
+    /// Panic-free payload access (panel R1-F2 hardening, judge-approved).
+    /// hii_sibt_block emits Some(Data) for every non-End block by construction;
+    /// this helper keeps that invariant local instead of relying on every call
+    /// site, so a future change cannot silently reintroduce an unwrap panic.
+    pub fn data_or_empty(&self) -> &'a [u8] {
+        self.Data.unwrap_or(&[])
+    }
 }
 
-pub fn hii_sibt_block(input: &[u8]) -> IResult<&[u8], HiiSibtBlock<'_>> {
-    do_parse!(
-        input,
-        typ: peek!(le_u8)
-            >> len: switch!(le_u8,
-                0x00 => value!(0) | // End block has no data
-                0x10 => peek!(do_parse!(s: scsu_string >> (s.len()))) | // Just SCSU string
-                0x11 => peek!(do_parse!(take!(1) >> s: scsu_string >> (s.len()))) | // One u8 and SCSU string
-                0x12 => peek!(do_parse!(cnt: le_u16 >>
-                                        v: count!(do_parse!(s: scsu_string >> (s.len())), cnt as usize) >>
-                                        ( v.iter().sum() ))) | // One u16 as count, and a number of SCSU strings
-                0x12 => peek!(do_parse!(take!(1) >>
-                                        cnt: le_u16 >>
-                                        v: count!(do_parse!(s: scsu_string >> (s.len())), cnt as usize) >>
-                                        ( v.iter().sum() ))) | // One u8, one u16 as count and a number of SCSU strings
-                0x14 => peek!(do_parse!(s: ucs2_string >> (s.len() * 2))) | // Just UCS2 string
-                0x15 => peek!(do_parse!(take!(1) >> s: ucs2_string >> (s.len()*2))) | // One u8 and UCS2 string
-                0x16 => peek!(do_parse!(cnt: le_u16 >>
-                                        v: count!(do_parse!(s: ucs2_string >> (s.len()*2)), cnt as usize) >>
-                                        ( v.iter().sum() ))) | // One u16 as count, and a number of UCS2 strings
-                0x17 => peek!(do_parse!(take!(1) >>
-                                        cnt: le_u16 >>
-                                        v: count!(do_parse!(s: ucs2_string >> (s.len()*2)), cnt as usize) >>
-                                        ( v.iter().sum() ))) | // One u8, one u16 as count, and a number of UCS2 strings
-                0x20 => value!(2) | // Duplicate block has one u16
-                0x21 => value!(2) | // Skip2 block has one u16
-                0x22 => value!(1) | // Skip1 block has one u8
-                0x30 => peek!(do_parse!(le_u8 >>
-                                  l: le_u8 >>
-                                  take!(l as usize) >>
-                                  ( l as usize ))) | // Obtain length from Ext1 block
-                0x31 => peek!(do_parse!(le_u8 >>
-                                  l: le_u16 >>
-                                  take!(l as usize) >>
-                                  ( l as usize ))) | // Obtain length from Ext2 block
-                0x32 => peek!(do_parse!(le_u8 >>
-                                  l: le_u32 >>
-                                  take!(l as usize) >>
-                                  ( l as usize )))  // Obtain length from Ext4 block
-            )
-            >> dat: cond_with_error!(len > 0, take!(len))
-            >> (HiiSibtBlock {
-                Type: HiiSibtType::from(typ),
-                Data: dat,
-            })
-    )
-}
-
-named!(
-    ucs2_string<Vec<u16>>,
-    map!(
-        many_till!(le_u16, verify!(le_u16, |n: u16| n == 0)),
-        |(mut v, n)| {
-            v.push(n);
-            v
+pub fn hii_sibt_blocks(input: &[u8]) -> nom8::IResult<&[u8], Vec<HiiSibtBlock<'_>>> {
+    // Judge ruling 2026-12-28 "a - terminate at end": the walk terminates at
+    // the first EFI_HII_SIBT_END block, per UEFI 2.11 §33.3.6.2 ("Processing
+    // continues until an EFI_HII_SIBT_END block is found") and the in-image
+    // Insyde HiiDatabaseDxe walk (disassembled from hiidb_pe.bin, walk at
+    // vaddr 0xCDC0-0xD035: loop tail `test al,al; jne dispatch` falls through
+    // to the END handler). This overrides the earlier continue-past-END
+    // behavior (which matched the C++ original UEFI.cpp and the pristine nom4
+    // baseline); the measured cost is recorded in
+    // verify/scan-loop-skipwalk-evidence.md (526 real-text strings on image
+    // 839c0737…, accepted per ruling).
+    // Error semantics preserved from many1: Err when the first block fails,
+    // partial-Ok (blocks so far) when a later block fails. No panics; a
+    // zero-progress guard prevents any infinite loop.
+    let mut blocks: Vec<HiiSibtBlock<'_>> = Vec::new();
+    let mut rest = input;
+    loop {
+        match nom8::combinator::complete(hii_sibt_block).parse(rest) {
+            Ok((r, block)) => {
+                if r.len() == rest.len() {
+                    return Err(verr(rest));
+                }
+                let is_end = matches!(block.Type, HiiSibtType::End);
+                blocks.push(block);
+                rest = r;
+                if is_end {
+                    break;
+                }
+            }
+            Err(e) => {
+                if blocks.is_empty() {
+                    return Err(e);
+                }
+                break;
+            }
         }
-    )
-);
-
-named!(
-    scsu_string<Vec<u8>>,
-    map!(many_till!(le_u8, verify!(le_u8, |n: u8| n == 0)), |(
-        mut v,
-        n,
-    )| {
-        v.push(n);
-        v
-    })
-);
-
-pub fn sibt_string_scsu(input: &[u8]) -> IResult<&[u8], String> {
-    do_parse!(
-        input,
-        s: scsu_string >> (String::from_utf8_lossy(&s[..s.len() - 1]).to_string())
-    )
+    }
+    Ok((rest, blocks))
 }
 
-pub fn sibt_string_scsu_font(input: &[u8]) -> IResult<&[u8], String> {
-    do_parse!(
-        input,
-        take!(1) >> s: scsu_string >> (String::from_utf8_lossy(&s[..s.len() - 1]).to_string())
-    )
+/// Phase 2 module 2: SIBT block parser ported to nom 8. `switch!` becomes `le_u8` + match.
+/// Data is exactly the bytes consumed after the BlockType byte (UEFI 2.11 §33.3.6.2,
+/// Table 33.17). Classified intended fixes (verify/classifications.json): 0x11/0x12/0x13
+/// (§33.3.6.2.8-.10), 0x15/0x16/0x17 (§33.3.6.2.12-.14), the missing 0x13 arm (was a
+/// duplicate 0x12), and the Ext1/2/4 arms (§33.3.6.2.3: Length is the WHOLE block size
+/// per the spec text and EDK2 FindStringBlock, judge ruling; each Ext arm takes
+/// Length-2-w payload bytes with a checked guard, so the stream advances exactly Length
+/// bytes). Zero-count 0x12/0x16 panic-safety is covered by the sibt_zero12/16 fixtures.
+pub fn hii_sibt_block(input: &[u8]) -> nom8::IResult<&[u8], HiiSibtBlock<'_>> {
+    let (body, typ) = nom8::number::complete::le_u8(input)?;
+    let block_type = HiiSibtType::from(typ);
+    if typ == 0x00 {
+        // End block: header only, no data (the old cond_with_error!(len > 0, ...) yielded None).
+        // Walk-level semantics (terminate at END vs continue past it) live in
+        // hii_sibt_blocks — judge ruling 2026-12-28 "a - terminate at end"
+        // (spec §33.3.6.2 + in-image Insyde walk; see verify/scan-loop-skipwalk-evidence.md).
+        return Ok((body, HiiSibtBlock { Type: block_type, Data: None }));
+    }
+    let (rest, ()) = match typ {
+        0x10 => { let (i, _) = scsu_string(body)?; (i, ()) }
+        0x11 => { let (i, _) = nom8::bytes::complete::take(1usize).parse(body)?; let (j, _) = scsu_string(i)?; (j, ()) }
+        0x12 => { let (i, cnt) = nom8::number::complete::le_u16(body)?; let (j, _) = nom8::multi::count(scsu_string, cnt as usize).parse(i)?; (j, ()) }
+        0x13 => { let (i, _) = nom8::bytes::complete::take(1usize).parse(body)?; let (j, cnt) = nom8::number::complete::le_u16(i)?; let (k, _) = nom8::multi::count(scsu_string, cnt as usize).parse(j)?; (k, ()) }
+        0x14 => { let (i, _) = ucs2_string(body)?; (i, ()) }
+        0x15 => { let (i, _) = nom8::bytes::complete::take(1usize).parse(body)?; let (j, _) = ucs2_string(i)?; (j, ()) }
+        0x16 => { let (i, cnt) = nom8::number::complete::le_u16(body)?; let (j, _) = nom8::multi::count(ucs2_string, cnt as usize).parse(i)?; (j, ()) }
+        0x17 => { let (i, _) = nom8::bytes::complete::take(1usize).parse(body)?; let (j, cnt) = nom8::number::complete::le_u16(i)?; let (k, _) = nom8::multi::count(ucs2_string, cnt as usize).parse(j)?; (k, ()) }
+        0x20 => { let (i, _) = nom8::number::complete::le_u16(body)?; (i, ()) }
+        0x21 => { let (i, _) = nom8::number::complete::le_u16(body)?; (i, ()) }
+        0x22 => { let (i, _) = nom8::number::complete::le_u8(body)?; (i, ()) }
+        0x30 => {
+            // §33.3.6.2.3 + EDK2 FindStringBlock (judge ruling): Length is the WHOLE
+            // block size, so payload = Length - 2 - w (w = Length-field width = 1).
+            let (i, _) = nom8::number::complete::le_u8(body)?;
+            let (j, l) = nom8::number::complete::le_u8(i)?;
+            let n = match l.checked_sub(3) { Some(n) => n, None => return Err(verr(j)) };
+            let (k, _) = nom8::bytes::complete::take(n as usize).parse(j)?;
+            (k, ())
+        }
+        0x31 => {
+            // §33.3.6.2.3: Length is the WHOLE block size; payload = Length - 4.
+            let (i, _) = nom8::number::complete::le_u8(body)?;
+            let (j, l) = nom8::number::complete::le_u16(i)?;
+            let n = match l.checked_sub(4) { Some(n) => n, None => return Err(verr(j)) };
+            let (k, _) = nom8::bytes::complete::take(n as usize).parse(j)?;
+            (k, ())
+        }
+        0x32 => {
+            // §33.3.6.2.3: Length is the WHOLE block size; payload = Length - 6.
+            let (i, _) = nom8::number::complete::le_u8(body)?;
+            let (j, l) = nom8::number::complete::le_u32(i)?;
+            let n = match l.checked_sub(6) { Some(n) => n, None => return Err(verr(j)) };
+            let (k, _) = nom8::bytes::complete::take(n as usize).parse(j)?;
+            (k, ())
+        }
+        _ => return Err(verr(body)), // unknown block type: nom 4 switch! errored here too
+    };
+    let data = &body[..body.len() - rest.len()];
+    Ok((rest, HiiSibtBlock { Type: block_type, Data: Some(data) }))
 }
 
-pub fn sibt_strings_scsu(input: &[u8]) -> IResult<&[u8], Vec<String>> {
-    do_parse!(
-        input,
-        cnt: le_u16
-            >> v: count!(
-                do_parse!(
-                    s: scsu_string >> (String::from_utf8_lossy(&s[..s.len() - 1]).to_string())
-                ),
-                cnt as usize
-            )
-            >> (v)
-    )
+pub fn ucs2_string(input: &[u8]) -> nom8::IResult<&[u8], Vec<u16>> {
+    let (input, (mut v, n)) = nom8::multi::many_till(
+        nom8::number::complete::le_u16,
+        nom8::combinator::verify(nom8::number::complete::le_u16, |n: &u16| *n == 0),
+    ).parse(input)?;
+    v.push(n);
+    Ok((input, v))
 }
 
-pub fn sibt_strings_scsu_font(input: &[u8]) -> IResult<&[u8], Vec<String>> {
-    do_parse!(
-        input,
-        take!(1)
-            >> cnt: le_u16
-            >> v: count!(
-                do_parse!(
-                    s: scsu_string >> (String::from_utf8_lossy(&s[..s.len() - 1]).to_string())
-                ),
-                cnt as usize
-            )
-            >> (v)
-    )
+pub fn scsu_string(input: &[u8]) -> nom8::IResult<&[u8], Vec<u8>> {
+    let (input, (mut v, n)) = nom8::multi::many_till(
+        nom8::number::complete::le_u8,
+        nom8::combinator::verify(nom8::number::complete::le_u8, |n: &u8| *n == 0),
+    ).parse(input)?;
+    v.push(n);
+    Ok((input, v))
 }
 
-pub fn sibt_string_ucs2(input: &[u8]) -> IResult<&[u8], String> {
-    do_parse!(
-        input,
-        s: ucs2_string >> (String::from_utf16_lossy(&s[..s.len() - 1]))
-    )
+pub fn sibt_string_scsu(input: &[u8]) -> nom8::IResult<&[u8], String> {
+    let (input, s) = scsu_string(input)?;
+    Ok((input, String::from_utf8_lossy(&s[..s.len() - 1]).to_string()))
 }
 
-pub fn sibt_string_ucs2_font(input: &[u8]) -> IResult<&[u8], String> {
-    do_parse!(
-        input,
-        take!(1) >> s: ucs2_string >> (String::from_utf16_lossy(&s[..s.len() - 1]))
-    )
+pub fn sibt_string_scsu_font(input: &[u8]) -> nom8::IResult<&[u8], String> {
+    let (input, _) = nom8::bytes::complete::take(1usize).parse(input)?;
+    sibt_string_scsu(input)
 }
 
-pub fn sibt_strings_ucs2(input: &[u8]) -> IResult<&[u8], Vec<String>> {
-    do_parse!(
-        input,
-        cnt: le_u16
-            >> v: count!(
-                do_parse!(s: ucs2_string >> (String::from_utf16_lossy(&s[..s.len() - 1]))),
-                cnt as usize
-            )
-            >> (v)
-    )
+pub fn sibt_strings_scsu(input: &[u8]) -> nom8::IResult<&[u8], Vec<String>> {
+    let (input, cnt) = nom8::number::complete::le_u16(input)?;
+    nom8::multi::count(sibt_string_scsu, cnt as usize).parse(input)
 }
 
-pub fn sibt_strings_ucs2_font(input: &[u8]) -> IResult<&[u8], Vec<String>> {
-    do_parse!(
-        input,
-        take!(1)
-            >> cnt: le_u16
-            >> v: count!(
-                do_parse!(s: ucs2_string >> (String::from_utf16_lossy(&s[..s.len() - 1]))),
-                cnt as usize
-            )
-            >> (v)
-    )
+pub fn sibt_strings_scsu_font(input: &[u8]) -> nom8::IResult<&[u8], Vec<String>> {
+    let (input, _) = nom8::bytes::complete::take(1usize).parse(input)?;
+    sibt_strings_scsu(input)
 }
 
-//
+pub fn sibt_string_ucs2(input: &[u8]) -> nom8::IResult<&[u8], String> {
+    let (input, s) = ucs2_string(input)?;
+    Ok((input, String::from_utf16_lossy(&s[..s.len() - 1])))
+}
+
+pub fn sibt_string_ucs2_font(input: &[u8]) -> nom8::IResult<&[u8], String> {
+    let (input, _) = nom8::bytes::complete::take(1usize).parse(input)?;
+    sibt_string_ucs2(input)
+}
+
+pub fn sibt_strings_ucs2(input: &[u8]) -> nom8::IResult<&[u8], Vec<String>> {
+    let (input, cnt) = nom8::number::complete::le_u16(input)?;
+    nom8::multi::count(sibt_string_ucs2, cnt as usize).parse(input)
+}
+
+pub fn sibt_strings_ucs2_font(input: &[u8]) -> nom8::IResult<&[u8], Vec<String>> {
+    let (input, _) = nom8::bytes::complete::take(1usize).parse(input)?;
+    sibt_strings_ucs2(input)
+}
+
 // HII form package
 //
 #[derive(Debug, PartialEq, Eq)]
@@ -400,26 +475,45 @@ pub struct IfrOperation<'a> {
     pub Length: u8,
     pub ScopeStart: bool,
     pub Data: Option<&'a [u8]>,
+    /// Judge ruling 2026-12-28 (C refined: "exact, covers everything"): the
+    /// COMPLETE op byte slice exactly as parsed — opcode byte, raw length byte
+    /// (including the scope bit), and payload — captured at parse time.
+    pub Raw: &'a [u8],
 }
 
-pub fn ifr_operation(input: &[u8]) -> IResult<&[u8], IfrOperation<'_>> {
-    do_parse!(
-        input,
-        opcode: le_u8
-            >> len_raw: le_u8
-            >> len: verify!(value!(len_raw & 0x7F), |val: u8| val >= 2)
-            >> data: cond_with_error!(len > 2, take!((len - 2) as usize))
-            >> (IfrOperation {
-                OpCode: IfrOpcode::from(opcode),
-                Length: len,
-                ScopeStart: (len_raw & 0x80) == 0x80,
-                Data: data
-            })
-    )
+pub fn ifr_operation(input: &[u8]) -> nom8::IResult<&[u8], IfrOperation<'_>> {
+    let start = input;
+    let (input, opcode) = nom8::number::complete::le_u8(input)?;
+    let (input, len_raw) = nom8::number::complete::le_u8(input)?;
+    let len = len_raw & 0x7F;
+    if len < 2 {
+        return Err(verr(input));
+    }
+    let (input, data) = if len > 2 {
+        let (i, d) = nom8::bytes::complete::take((len - 2) as usize).parse(input)?;
+        (i, Some(d))
+    } else {
+        (input, None)
+    };
+    Ok((input, IfrOperation {
+        OpCode: IfrOpcode::from(opcode),
+        Length: len,
+        ScopeStart: (len_raw & 0x80) == 0x80,
+        Data: data,
+        Raw: &start[..start.len() - input.len()],
+    }))
 }
 
-pub fn ifr_operations(input: &[u8]) -> IResult<&[u8], Vec<IfrOperation<'_>>> {
-    do_parse!(input, v: many1!(complete!(ifr_operation)) >> (v))
+pub fn ifr_operations(input: &[u8]) -> nom8::IResult<&[u8], Vec<IfrOperation<'_>>> {
+    nom8::multi::many1(nom8::combinator::complete(ifr_operation)).parse(input)
+}
+
+/// Task 3 ruling: `Data` stays `Option<&[u8]>`; zero-payload ops yield an empty slice through
+/// this helper instead of panicking at `Data.unwrap()` call sites (finding 1, intended fix).
+impl<'a> IfrOperation<'a> {
+    pub fn data_or_empty(&self) -> &'a [u8] {
+        self.Data.unwrap_or(&[])
+    }
 }
 
 #[derive(Debug, Eq, PartialEq, Copy, Clone)]
@@ -782,16 +876,13 @@ pub struct IfrForm {
     pub TitleStringId: u16,
 }
 
-pub fn ifr_form(input: &[u8]) -> IResult<&[u8], IfrForm> {
-    do_parse!(
-        input,
-        fid: le_u16
-            >> tsid: le_u16
-            >> (IfrForm {
-                FormId: fid,
-                TitleStringId: tsid,
-            })
-    )
+pub fn ifr_form(input: &[u8]) -> nom8::IResult<&[u8], IfrForm> {
+    let (input, fid) = nom8::number::complete::le_u16(input)?;
+    let (input, tsid) = nom8::number::complete::le_u16(input)?;
+    Ok((input, IfrForm {
+        FormId: fid,
+        TitleStringId: tsid,
+    }))
 }
 
 //
@@ -804,18 +895,15 @@ pub struct IfrSubtitle {
     pub Flags: u8,
 }
 
-pub fn ifr_subtitle(input: &[u8]) -> IResult<&[u8], IfrSubtitle> {
-    do_parse!(
-        input,
-        p: le_u16
-            >> h: le_u16
-            >> f: le_u8
-            >> (IfrSubtitle {
-                PromptStringId: p,
-                HelpStringId: h,
-                Flags: f,
-            })
-    )
+pub fn ifr_subtitle(input: &[u8]) -> nom8::IResult<&[u8], IfrSubtitle> {
+    let (input, p) = nom8::number::complete::le_u16(input)?;
+    let (input, h) = nom8::number::complete::le_u16(input)?;
+    let (input, f) = nom8::number::complete::le_u8(input)?;
+    Ok((input, IfrSubtitle {
+        PromptStringId: p,
+        HelpStringId: h,
+        Flags: f,
+    }))
 }
 
 //
@@ -828,18 +916,15 @@ pub struct IfrText {
     pub TextId: u16,
 }
 
-pub fn ifr_text(input: &[u8]) -> IResult<&[u8], IfrText> {
-    do_parse!(
-        input,
-        p: le_u16
-            >> h: le_u16
-            >> t: le_u16
-            >> (IfrText {
-                PromptStringId: p,
-                HelpStringId: h,
-                TextId: t,
-            })
-    )
+pub fn ifr_text(input: &[u8]) -> nom8::IResult<&[u8], IfrText> {
+    let (input, p) = nom8::number::complete::le_u16(input)?;
+    let (input, h) = nom8::number::complete::le_u16(input)?;
+    let (input, t) = nom8::number::complete::le_u16(input)?;
+    Ok((input, IfrText {
+        PromptStringId: p,
+        HelpStringId: h,
+        TextId: t,
+    }))
 }
 
 //
@@ -850,8 +935,9 @@ pub struct IfrImage {
     pub ImageId: u16,
 }
 
-pub fn ifr_image(input: &[u8]) -> IResult<&[u8], IfrImage> {
-    do_parse!(input, iid: le_u16 >> (IfrImage { ImageId: iid }))
+pub fn ifr_image(input: &[u8]) -> nom8::IResult<&[u8], IfrImage> {
+    let (input, iid) = nom8::number::complete::le_u16(input)?;
+    Ok((input, IfrImage { ImageId: iid }))
 }
 
 //
@@ -872,42 +958,39 @@ pub struct IfrOneOf {
     pub MinMaxStepData64: [Option<u64>; 3],
 }
 
-pub fn ifr_one_of(input: &[u8]) -> IResult<&[u8], IfrOneOf> {
-    do_parse!(
-        input,
-        psid: le_u16
-            >> hsid: le_u16
-            >> qid: le_u16
-            >> vsid: le_u16
-            >> vsin: le_u16
-            >> qf: le_u8
-            >> f: le_u8
-            >> mms8_0: cond!(f & 0x03 == 0, le_u8)
-            >> mms8_1: cond!(f & 0x03 == 0, le_u8)
-            >> mms8_2: cond!(f & 0x03 == 0, le_u8)
-            >> mms16_0: cond!(f & 0x03 == 1, le_u16)
-            >> mms16_1: cond!(f & 0x03 == 1, le_u16)
-            >> mms16_2: cond!(f & 0x03 == 1, le_u16)
-            >> mms32_0: cond!(f & 0x03 == 2, le_u32)
-            >> mms32_1: cond!(f & 0x03 == 2, le_u32)
-            >> mms32_2: cond!(f & 0x03 == 2, le_u32)
-            >> mms64_0: cond!(f & 0x03 == 3, le_u64)
-            >> mms64_1: cond!(f & 0x03 == 3, le_u64)
-            >> mms64_2: cond!(f & 0x03 == 3, le_u64)
-            >> (IfrOneOf {
-                PromptStringId: psid,
-                HelpStringId: hsid,
-                QuestionId: qid,
-                VarStoreId: vsid,
-                VarStoreInfo: vsin,
-                QuestionFlags: qf,
-                Flags: f,
-                MinMaxStepData8: [mms8_0, mms8_1, mms8_2],
-                MinMaxStepData16: [mms16_0, mms16_1, mms16_2],
-                MinMaxStepData32: [mms32_0, mms32_1, mms32_2],
-                MinMaxStepData64: [mms64_0, mms64_1, mms64_2],
-            })
-    )
+pub fn ifr_one_of(input: &[u8]) -> nom8::IResult<&[u8], IfrOneOf> {
+    let (input, psid) = nom8::number::complete::le_u16(input)?;
+    let (input, hsid) = nom8::number::complete::le_u16(input)?;
+    let (input, qid) = nom8::number::complete::le_u16(input)?;
+    let (input, vsid) = nom8::number::complete::le_u16(input)?;
+    let (input, vsin) = nom8::number::complete::le_u16(input)?;
+    let (input, qf) = nom8::number::complete::le_u8(input)?;
+    let (input, f) = nom8::number::complete::le_u8(input)?;
+    let (input, mms8_0) = nom8::combinator::cond(f & 0x03 == 0, nom8::number::complete::le_u8).parse(input)?;
+    let (input, mms8_1) = nom8::combinator::cond(f & 0x03 == 0, nom8::number::complete::le_u8).parse(input)?;
+    let (input, mms8_2) = nom8::combinator::cond(f & 0x03 == 0, nom8::number::complete::le_u8).parse(input)?;
+    let (input, mms16_0) = nom8::combinator::cond(f & 0x03 == 1, nom8::number::complete::le_u16).parse(input)?;
+    let (input, mms16_1) = nom8::combinator::cond(f & 0x03 == 1, nom8::number::complete::le_u16).parse(input)?;
+    let (input, mms16_2) = nom8::combinator::cond(f & 0x03 == 1, nom8::number::complete::le_u16).parse(input)?;
+    let (input, mms32_0) = nom8::combinator::cond(f & 0x03 == 2, nom8::number::complete::le_u32).parse(input)?;
+    let (input, mms32_1) = nom8::combinator::cond(f & 0x03 == 2, nom8::number::complete::le_u32).parse(input)?;
+    let (input, mms32_2) = nom8::combinator::cond(f & 0x03 == 2, nom8::number::complete::le_u32).parse(input)?;
+    let (input, mms64_0) = nom8::combinator::cond(f & 0x03 == 3, nom8::number::complete::le_u64).parse(input)?;
+    let (input, mms64_1) = nom8::combinator::cond(f & 0x03 == 3, nom8::number::complete::le_u64).parse(input)?;
+    let (input, mms64_2) = nom8::combinator::cond(f & 0x03 == 3, nom8::number::complete::le_u64).parse(input)?;
+    Ok((input, IfrOneOf {
+        PromptStringId: psid,
+        HelpStringId: hsid,
+        QuestionId: qid,
+        VarStoreId: vsid,
+        VarStoreInfo: vsin,
+        QuestionFlags: qf,
+        Flags: f,
+        MinMaxStepData8: [mms8_0, mms8_1, mms8_2],
+        MinMaxStepData16: [mms16_0, mms16_1, mms16_2],
+        MinMaxStepData32: [mms32_0, mms32_1, mms32_2],
+        MinMaxStepData64: [mms64_0, mms64_1, mms64_2],
+    }))
 }
 
 //
@@ -930,26 +1013,23 @@ pub enum IfrCheckBoxDefaultFlags {
     MfgDefault = 0x02,
 }
 
-pub fn ifr_check_box(input: &[u8]) -> IResult<&[u8], IfrCheckBox> {
-    do_parse!(
-        input,
-        psid: le_u16
-            >> hsid: le_u16
-            >> qid: le_u16
-            >> vsid: le_u16
-            >> vsin: le_u16
-            >> qf: le_u8
-            >> f: le_u8
-            >> (IfrCheckBox {
-                PromptStringId: psid,
-                HelpStringId: hsid,
-                QuestionId: qid,
-                VarStoreId: vsid,
-                VarStoreInfo: vsin,
-                QuestionFlags: qf,
-                Flags: f,
-            })
-    )
+pub fn ifr_check_box(input: &[u8]) -> nom8::IResult<&[u8], IfrCheckBox> {
+    let (input, psid) = nom8::number::complete::le_u16(input)?;
+    let (input, hsid) = nom8::number::complete::le_u16(input)?;
+    let (input, qid) = nom8::number::complete::le_u16(input)?;
+    let (input, vsid) = nom8::number::complete::le_u16(input)?;
+    let (input, vsin) = nom8::number::complete::le_u16(input)?;
+    let (input, qf) = nom8::number::complete::le_u8(input)?;
+    let (input, f) = nom8::number::complete::le_u8(input)?;
+    Ok((input, IfrCheckBox {
+        PromptStringId: psid,
+        HelpStringId: hsid,
+        QuestionId: qid,
+        VarStoreId: vsid,
+        VarStoreInfo: vsin,
+        QuestionFlags: qf,
+        Flags: f,
+    }))
 }
 
 //
@@ -970,42 +1050,39 @@ pub struct IfrNumeric {
     pub MinMaxStepData64: [Option<u64>; 3],
 }
 
-pub fn ifr_numeric(input: &[u8]) -> IResult<&[u8], IfrNumeric> {
-    do_parse!(
-        input,
-        psid: le_u16
-            >> hsid: le_u16
-            >> qid: le_u16
-            >> vsid: le_u16
-            >> vsin: le_u16
-            >> qf: le_u8
-            >> f: le_u8
-            >> mms8_0: cond!(f & 0x03 == 0, le_u8)
-            >> mms8_1: cond!(f & 0x03 == 0, le_u8)
-            >> mms8_2: cond!(f & 0x03 == 0, le_u8)
-            >> mms16_0: cond!(f & 0x03 == 1, le_u16)
-            >> mms16_1: cond!(f & 0x03 == 1, le_u16)
-            >> mms16_2: cond!(f & 0x03 == 1, le_u16)
-            >> mms32_0: cond!(f & 0x03 == 2, le_u32)
-            >> mms32_1: cond!(f & 0x03 == 2, le_u32)
-            >> mms32_2: cond!(f & 0x03 == 2, le_u32)
-            >> mms64_0: cond!(f & 0x03 == 3, le_u64)
-            >> mms64_1: cond!(f & 0x03 == 3, le_u64)
-            >> mms64_2: cond!(f & 0x03 == 3, le_u64)
-            >> (IfrNumeric {
-                PromptStringId: psid,
-                HelpStringId: hsid,
-                QuestionId: qid,
-                VarStoreId: vsid,
-                VarStoreInfo: vsin,
-                QuestionFlags: qf,
-                Flags: f,
-                MinMaxStepData8: [mms8_0, mms8_1, mms8_2],
-                MinMaxStepData16: [mms16_0, mms16_1, mms16_2],
-                MinMaxStepData32: [mms32_0, mms32_1, mms32_2],
-                MinMaxStepData64: [mms64_0, mms64_1, mms64_2],
-            })
-    )
+pub fn ifr_numeric(input: &[u8]) -> nom8::IResult<&[u8], IfrNumeric> {
+    let (input, psid) = nom8::number::complete::le_u16(input)?;
+    let (input, hsid) = nom8::number::complete::le_u16(input)?;
+    let (input, qid) = nom8::number::complete::le_u16(input)?;
+    let (input, vsid) = nom8::number::complete::le_u16(input)?;
+    let (input, vsin) = nom8::number::complete::le_u16(input)?;
+    let (input, qf) = nom8::number::complete::le_u8(input)?;
+    let (input, f) = nom8::number::complete::le_u8(input)?;
+    let (input, mms8_0) = nom8::combinator::cond(f & 0x03 == 0, nom8::number::complete::le_u8).parse(input)?;
+    let (input, mms8_1) = nom8::combinator::cond(f & 0x03 == 0, nom8::number::complete::le_u8).parse(input)?;
+    let (input, mms8_2) = nom8::combinator::cond(f & 0x03 == 0, nom8::number::complete::le_u8).parse(input)?;
+    let (input, mms16_0) = nom8::combinator::cond(f & 0x03 == 1, nom8::number::complete::le_u16).parse(input)?;
+    let (input, mms16_1) = nom8::combinator::cond(f & 0x03 == 1, nom8::number::complete::le_u16).parse(input)?;
+    let (input, mms16_2) = nom8::combinator::cond(f & 0x03 == 1, nom8::number::complete::le_u16).parse(input)?;
+    let (input, mms32_0) = nom8::combinator::cond(f & 0x03 == 2, nom8::number::complete::le_u32).parse(input)?;
+    let (input, mms32_1) = nom8::combinator::cond(f & 0x03 == 2, nom8::number::complete::le_u32).parse(input)?;
+    let (input, mms32_2) = nom8::combinator::cond(f & 0x03 == 2, nom8::number::complete::le_u32).parse(input)?;
+    let (input, mms64_0) = nom8::combinator::cond(f & 0x03 == 3, nom8::number::complete::le_u64).parse(input)?;
+    let (input, mms64_1) = nom8::combinator::cond(f & 0x03 == 3, nom8::number::complete::le_u64).parse(input)?;
+    let (input, mms64_2) = nom8::combinator::cond(f & 0x03 == 3, nom8::number::complete::le_u64).parse(input)?;
+    Ok((input, IfrNumeric {
+        PromptStringId: psid,
+        HelpStringId: hsid,
+        QuestionId: qid,
+        VarStoreId: vsid,
+        VarStoreInfo: vsin,
+        QuestionFlags: qf,
+        Flags: f,
+        MinMaxStepData8: [mms8_0, mms8_1, mms8_2],
+        MinMaxStepData16: [mms16_0, mms16_1, mms16_2],
+        MinMaxStepData32: [mms32_0, mms32_1, mms32_2],
+        MinMaxStepData64: [mms64_0, mms64_1, mms64_2],
+    }))
 }
 
 //
@@ -1023,28 +1100,25 @@ pub struct IfrPassword {
     pub MaxSize: u16,
 }
 
-pub fn ifr_password(input: &[u8]) -> IResult<&[u8], IfrPassword> {
-    do_parse!(
-        input,
-        psid: le_u16
-            >> hsid: le_u16
-            >> qid: le_u16
-            >> vsid: le_u16
-            >> vsin: le_u16
-            >> qf: le_u8
-            >> ms: le_u16
-            >> xs: le_u16
-            >> (IfrPassword {
-                PromptStringId: psid,
-                HelpStringId: hsid,
-                QuestionId: qid,
-                VarStoreId: vsid,
-                VarStoreInfo: vsin,
-                QuestionFlags: qf,
-                MinSize: ms,
-                MaxSize: xs,
-            })
-    )
+pub fn ifr_password(input: &[u8]) -> nom8::IResult<&[u8], IfrPassword> {
+    let (input, psid) = nom8::number::complete::le_u16(input)?;
+    let (input, hsid) = nom8::number::complete::le_u16(input)?;
+    let (input, qid) = nom8::number::complete::le_u16(input)?;
+    let (input, vsid) = nom8::number::complete::le_u16(input)?;
+    let (input, vsin) = nom8::number::complete::le_u16(input)?;
+    let (input, qf) = nom8::number::complete::le_u8(input)?;
+    let (input, ms) = nom8::number::complete::le_u16(input)?;
+    let (input, xs) = nom8::number::complete::le_u16(input)?;
+    Ok((input, IfrPassword {
+        PromptStringId: psid,
+        HelpStringId: hsid,
+        QuestionId: qid,
+        VarStoreId: vsid,
+        VarStoreInfo: vsin,
+        QuestionFlags: qf,
+        MinSize: ms,
+        MaxSize: xs,
+    }))
 }
 
 //
@@ -1063,18 +1137,15 @@ pub struct HiiTime {
     pub Second: u8,
 }
 
-pub fn hii_time(input: &[u8]) -> IResult<&[u8], HiiTime> {
-    do_parse!(
-        input,
-        h: le_u8
-            >> m: le_u8
-            >> s: le_u8
-            >> (HiiTime {
-                Hour: h,
-                Minute: m,
-                Second: s,
-            })
-    )
+pub fn hii_time(input: &[u8]) -> nom8::IResult<&[u8], HiiTime> {
+    let (input, h) = nom8::number::complete::le_u8(input)?;
+    let (input, m) = nom8::number::complete::le_u8(input)?;
+    let (input, s) = nom8::number::complete::le_u8(input)?;
+    Ok((input, HiiTime {
+        Hour: h,
+        Minute: m,
+        Second: s,
+    }))
 }
 
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
@@ -1084,18 +1155,15 @@ pub struct HiiDate {
     pub Day: u8,
 }
 
-pub fn hii_date(input: &[u8]) -> IResult<&[u8], HiiDate> {
-    do_parse!(
-        input,
-        y: le_u16
-            >> m: le_u8
-            >> d: le_u8
-            >> (HiiDate {
-                Year: y,
-                Month: m,
-                Day: d,
-            })
-    )
+pub fn hii_date(input: &[u8]) -> nom8::IResult<&[u8], HiiDate> {
+    let (input, y) = nom8::number::complete::le_u16(input)?;
+    let (input, m) = nom8::number::complete::le_u8(input)?;
+    let (input, d) = nom8::number::complete::le_u8(input)?;
+    Ok((input, HiiDate {
+        Year: y,
+        Month: m,
+        Day: d,
+    }))
 }
 
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
@@ -1106,21 +1174,23 @@ pub struct HiiRef {
     pub DevicePathStringId: Option<u16>,
 }
 
-pub fn hii_ref(input: &[u8]) -> IResult<&[u8], HiiRef> {
-    do_parse!(
-        input,
-        r: peek!(rest)
-            >> qid: cond_with_error!(r.len() >= 2, le_u16)
-            >> fid: cond_with_error!(r.len() >= 4, le_u16)
-            >> fsg: cond_with_error!(r.len() >= 20, guid)
-            >> dpid: cond_with_error!(r.len() >= 24, le_u16)
-            >> (HiiRef {
-                QuestionId: qid,
-                FormId: fid,
-                FormSetGuid: fsg,
-                DevicePathStringId: dpid,
-            })
-    )
+pub fn hii_ref(input: &[u8]) -> nom8::IResult<&[u8], HiiRef> {
+    // peek!(rest) bound once at entry; all cond thresholds use that snapshot.
+    let remaining = input.len();
+    // OFF-BY-TWO FIX: DevicePathStringId threshold 24 -> 22. The optional span
+    // is QuestionId(2) + FormId(2) + FormSetGuid(16) + DevicePathStringId(2)
+    // = 22 bytes (UEFI 2.11 section 33.3.8.3.59); 24 dropped the field on
+    // 22-23 byte spans.
+    let (input, qid) = nom8::combinator::cond(remaining >= 2, nom8::number::complete::le_u16).parse(input)?;
+    let (input, fid) = nom8::combinator::cond(remaining >= 4, nom8::number::complete::le_u16).parse(input)?;
+    let (input, fsg) = nom8::combinator::cond(remaining >= 20, guid).parse(input)?;
+    let (input, dpid) = nom8::combinator::cond(remaining >= 22, nom8::number::complete::le_u16).parse(input)?;
+    Ok((input, HiiRef {
+        QuestionId: qid,
+        FormId: fid,
+        FormSetGuid: fsg,
+        DevicePathStringId: dpid,
+    }))
 }
 
 #[derive(Debug, Eq, PartialEq, Clone)]
@@ -1177,27 +1247,61 @@ impl fmt::Display for IfrTypeValue {
     }
 }
 
-fn ifr_type_value(input: &[u8]) -> IResult<&[u8], IfrTypeValue> {
-    do_parse!(
-        input,
-        val: switch!(le_u8,
-                0x00 => do_parse!(i: le_u8 >> ( IfrTypeValue::NumSize8(i) )) |
-                0x01 => do_parse!(i: le_u16 >> ( IfrTypeValue::NumSize16(i) )) |
-                0x02 => do_parse!(i: le_u32 >> ( IfrTypeValue::NumSize32(i) )) |
-                0x03 => do_parse!(i: le_u64 >> ( IfrTypeValue::NumSize64(i) )) |
-                0x04 => do_parse!(i: le_u8 >> ( IfrTypeValue::Boolean(i != 0) )) |
-                0x05 => do_parse!(t: hii_time >> ( IfrTypeValue::Time(t) )) |
-                0x06 => do_parse!(d: hii_date >> ( IfrTypeValue::Date(d) )) |
-                0x07 => do_parse!(i: le_u16 >> ( IfrTypeValue::String(i) )) |
-                0x08 => value!(IfrTypeValue::Other) |
-                0x09 => value!(IfrTypeValue::Undefined) |
-                0x0A => do_parse!(i: le_u16 >> ( IfrTypeValue::Action(i) )) |
-                0x0B => do_parse!(b: rest >> ( IfrTypeValue::Buffer(b.to_vec()) )) |
-                0x0C => do_parse!(r: hii_ref >> ( IfrTypeValue::Ref(r) )) |
-                x => value!(IfrTypeValue::Unknown(x))
-        ) >> rest
-            >> (val)
-    )
+fn ifr_type_value(input: &[u8]) -> nom8::IResult<&[u8], IfrTypeValue> {
+    // nom 4 switch!(le_u8, ...) -> le_u8 + Rust match (same mapping as SIBT).
+    let (input, tag) = nom8::number::complete::le_u8(input)?;
+    let (input, val) = match tag {
+        0x00 => {
+            let (i, v) = nom8::number::complete::le_u8(input)?;
+            (i, IfrTypeValue::NumSize8(v))
+        }
+        0x01 => {
+            let (i, v) = nom8::number::complete::le_u16(input)?;
+            (i, IfrTypeValue::NumSize16(v))
+        }
+        0x02 => {
+            let (i, v) = nom8::number::complete::le_u32(input)?;
+            (i, IfrTypeValue::NumSize32(v))
+        }
+        0x03 => {
+            let (i, v) = nom8::number::complete::le_u64(input)?;
+            (i, IfrTypeValue::NumSize64(v))
+        }
+        0x04 => {
+            let (i, v) = nom8::number::complete::le_u8(input)?;
+            (i, IfrTypeValue::Boolean(v != 0))
+        }
+        0x05 => {
+            let (i, v) = hii_time(input)?;
+            (i, IfrTypeValue::Time(v))
+        }
+        0x06 => {
+            let (i, v) = hii_date(input)?;
+            (i, IfrTypeValue::Date(v))
+        }
+        0x07 => {
+            let (i, v) = nom8::number::complete::le_u16(input)?;
+            (i, IfrTypeValue::String(v))
+        }
+        0x08 => (input, IfrTypeValue::Other),
+        0x09 => (input, IfrTypeValue::Undefined),
+        0x0A => {
+            let (i, v) = nom8::number::complete::le_u16(input)?;
+            (i, IfrTypeValue::Action(v))
+        }
+        0x0B => {
+            // rest: Buffer takes everything remaining.
+            let b = input;
+            (&b[b.len()..], IfrTypeValue::Buffer(b.to_vec()))
+        }
+        0x0C => {
+            let (i, v) = hii_ref(input)?;
+            (i, IfrTypeValue::Ref(v))
+        }
+        x => (input, IfrTypeValue::Unknown(x)),
+    };
+    // nom 4 ended with `>> rest`: consume and discard everything remaining.
+    Ok((&input[input.len()..], val))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1207,18 +1311,15 @@ pub struct IfrOneOfOption {
     pub Value: IfrTypeValue,
 }
 
-pub fn ifr_one_of_option(input: &[u8]) -> IResult<&[u8], IfrOneOfOption> {
-    do_parse!(
-        input,
-        osid: le_u16
-            >> flgs: le_u8
-            >> val: ifr_type_value
-            >> (IfrOneOfOption {
-                OptionStringId: osid,
-                Flags: flgs,
-                Value: val,
-            })
-    )
+pub fn ifr_one_of_option(input: &[u8]) -> nom8::IResult<&[u8], IfrOneOfOption> {
+    let (input, osid) = nom8::number::complete::le_u16(input)?;
+    let (input, flgs) = nom8::number::complete::le_u8(input)?;
+    let (input, val) = ifr_type_value(input)?;
+    Ok((input, IfrOneOfOption {
+        OptionStringId: osid,
+        Flags: flgs,
+        Value: val,
+    }))
 }
 
 //0x0A => IfrOpcode::SuppressIf
@@ -1238,27 +1339,25 @@ pub struct IfrAction {
     pub ConfigStringId: Option<u16>,
 }
 
-pub fn ifr_action(input: &[u8]) -> IResult<&[u8], IfrAction> {
-    do_parse!(
-        input,
-        psid: le_u16
-            >> hsid: le_u16
-            >> qid: le_u16
-            >> vsid: le_u16
-            >> vsin: le_u16
-            >> qf: le_u8
-            >> r: peek!(rest)
-            >> csid: cond_with_error!(r.len() >= 2, le_u16)
-            >> (IfrAction {
-                PromptStringId: psid,
-                HelpStringId: hsid,
-                QuestionId: qid,
-                VarStoreId: vsid,
-                VarStoreInfo: vsin,
-                QuestionFlags: qf,
-                ConfigStringId: csid,
-            })
-    )
+pub fn ifr_action(input: &[u8]) -> nom8::IResult<&[u8], IfrAction> {
+    let (input, psid) = nom8::number::complete::le_u16(input)?;
+    let (input, hsid) = nom8::number::complete::le_u16(input)?;
+    let (input, qid) = nom8::number::complete::le_u16(input)?;
+    let (input, vsid) = nom8::number::complete::le_u16(input)?;
+    let (input, vsin) = nom8::number::complete::le_u16(input)?;
+    let (input, qf) = nom8::number::complete::le_u8(input)?;
+    // peek!(rest) bound once at this point; cond_with_error!(r.len() >= 2, le_u16) -> cond(...)
+    let remaining = input.len();
+    let (input, csid) = nom8::combinator::cond(remaining >= 2, nom8::number::complete::le_u16).parse(input)?;
+    Ok((input, IfrAction {
+        PromptStringId: psid,
+        HelpStringId: hsid,
+        QuestionId: qid,
+        VarStoreId: vsid,
+        VarStoreInfo: vsin,
+        QuestionFlags: qf,
+        ConfigStringId: csid,
+    }))
 }
 
 //
@@ -1271,18 +1370,15 @@ pub struct IfrResetButton {
     pub DefaultId: u16,
 }
 
-pub fn ifr_reset_button(input: &[u8]) -> IResult<&[u8], IfrResetButton> {
-    do_parse!(
-        input,
-        p: le_u16
-            >> h: le_u16
-            >> d: le_u16
-            >> (IfrResetButton {
-                PromptStringId: p,
-                HelpStringId: h,
-                DefaultId: d,
-            })
-    )
+pub fn ifr_reset_button(input: &[u8]) -> nom8::IResult<&[u8], IfrResetButton> {
+    let (input, p) = nom8::number::complete::le_u16(input)?;
+    let (input, h) = nom8::number::complete::le_u16(input)?;
+    let (input, d) = nom8::number::complete::le_u16(input)?;
+    Ok((input, IfrResetButton {
+        PromptStringId: p,
+        HelpStringId: h,
+        DefaultId: d,
+    }))
 }
 
 //
@@ -1298,24 +1394,29 @@ pub struct IfrFormSet {
 }
 
 // Making Flags optional here is required because of some files found in the wild
-pub fn ifr_form_set(input: &[u8]) -> IResult<&[u8], IfrFormSet> {
-    do_parse!(
-        input,
-        mg: guid
-            >> tsid: le_u16
-            >> hsid: le_u16
-            >> r: peek!(rest)
-            >> flags: cond_with_error!(!r.is_empty(), le_u8)
-            >> guids_count: cond_with_error!(!r.is_empty(), value!(flags.unwrap() & 0x03))
-            >> guids: cond_with_error!(!r.is_empty(), count!(guid, guids_count.unwrap() as usize))
-            >> (IfrFormSet {
-                Guid: mg,
-                TitleStringId: tsid,
-                HelpStringId: hsid,
-                Flags: flags,
-                ClassGuids: guids,
-            })
-    )
+pub fn ifr_form_set(input: &[u8]) -> nom8::IResult<&[u8], IfrFormSet> {
+    let (input, mg) = guid(input)?;
+    let (input, tsid) = nom8::number::complete::le_u16(input)?;
+    let (input, hsid) = nom8::number::complete::le_u16(input)?;
+    // peek!(rest) bound once here; all three conditions use that snapshot.
+    let remaining = input.len();
+    let (input, flags) = nom8::combinator::cond(remaining > 0, nom8::number::complete::le_u8).parse(input)?;
+    // value!(flags.unwrap() & 0x03) consumes no input; flags is Some whenever
+    // remaining > 0, so the unwrap cannot panic here (same as nom 4).
+    let guids_count = if remaining > 0 { Some(flags.unwrap() & 0x03) } else { None };
+    let (input, guids) = if remaining > 0 {
+        let (i, v) = nom8::multi::count(guid, guids_count.unwrap() as usize).parse(input)?;
+        (i, Some(v))
+    } else {
+        (input, None)
+    };
+    Ok((input, IfrFormSet {
+        Guid: mg,
+        TitleStringId: tsid,
+        HelpStringId: hsid,
+        Flags: flags,
+        ClassGuids: guids,
+    }))
 }
 
 //
@@ -1335,36 +1436,36 @@ pub struct IfrRef {
     pub DevicePathId: Option<u16>,
 }
 
-pub fn ifr_ref(input: &[u8]) -> IResult<&[u8], IfrRef> {
-    do_parse!(
-        input,
-        psid: le_u16
-            >> hsid: le_u16
-            >> qid: le_u16
-            >> vsid: le_u16
-            >> vsin: le_u16
-            >> qf: le_u8
-            >> r: peek!(rest)
-            >> fid: cond_with_error!(r.len() >= 2, le_u16)
-            >> rqid: cond_with_error!(r.len() >= 4, le_u16)
-            >> fsg: cond_with_error!(r.len() >= 20, guid)
-            >> dpid: cond_with_error!(r.len() >= 24, le_u16)
-            >> (IfrRef {
-                PromptStringId: psid,
-                HelpStringId: hsid,
-                QuestionId: qid,
-                VarStoreId: vsid,
-                VarStoreInfo: vsin,
-                QuestionFlags: qf,
-                FormId: fid,
-                RefQuestionId: rqid,
-                FormSetGuid: fsg,
-                DevicePathId: dpid,
-            })
-    )
+pub fn ifr_ref(input: &[u8]) -> nom8::IResult<&[u8], IfrRef> {
+    let (input, psid) = nom8::number::complete::le_u16(input)?;
+    let (input, hsid) = nom8::number::complete::le_u16(input)?;
+    let (input, qid) = nom8::number::complete::le_u16(input)?;
+    let (input, vsid) = nom8::number::complete::le_u16(input)?;
+    let (input, vsin) = nom8::number::complete::le_u16(input)?;
+    let (input, qf) = nom8::number::complete::le_u8(input)?;
+    // peek!(rest) bound once here; cond thresholds use that snapshot.
+    let remaining = input.len();
+    // OFF-BY-TWO FIX: DevicePathId threshold 24 -> 22. Optional span =
+    // FormId(2) + RefQuestionId(2) + FormSetGuid(16) + DevicePathId(2)
+    // = 22 bytes (UEFI 2.11 section 33.3.8.3.59).
+    let (input, fid) = nom8::combinator::cond(remaining >= 2, nom8::number::complete::le_u16).parse(input)?;
+    let (input, rqid) = nom8::combinator::cond(remaining >= 4, nom8::number::complete::le_u16).parse(input)?;
+    let (input, fsg) = nom8::combinator::cond(remaining >= 20, guid).parse(input)?;
+    let (input, dpid) = nom8::combinator::cond(remaining >= 22, nom8::number::complete::le_u16).parse(input)?;
+    Ok((input, IfrRef {
+        PromptStringId: psid,
+        HelpStringId: hsid,
+        QuestionId: qid,
+        VarStoreId: vsid,
+        VarStoreInfo: vsin,
+        QuestionFlags: qf,
+        FormId: fid,
+        RefQuestionId: rqid,
+        FormSetGuid: fsg,
+        DevicePathId: dpid,
+    }))
 }
 
-//
 //0x10 => IfrOpcode::NoSubmitIf
 //
 #[derive(Debug, PartialEq, Eq)]
@@ -1372,14 +1473,11 @@ pub struct IfrNoSumbitIf {
     pub ErrorStringId: u16,
 }
 
-pub fn ifr_no_submit_if(input: &[u8]) -> IResult<&[u8], IfrNoSumbitIf> {
-    do_parse!(
-        input,
-        esid: le_u16
-            >> (IfrNoSumbitIf {
-                ErrorStringId: esid,
-            })
-    )
+pub fn ifr_no_submit_if(input: &[u8]) -> nom8::IResult<&[u8], IfrNoSumbitIf> {
+    let (input, esid) = nom8::number::complete::le_u16(input)?;
+    Ok((input, IfrNoSumbitIf {
+        ErrorStringId: esid,
+    }))
 }
 
 //
@@ -1390,14 +1488,11 @@ pub struct IfrInconsistentIf {
     pub ErrorStringId: u16,
 }
 
-pub fn ifr_inconsistent_if(input: &[u8]) -> IResult<&[u8], IfrInconsistentIf> {
-    do_parse!(
-        input,
-        esid: le_u16
-            >> (IfrInconsistentIf {
-                ErrorStringId: esid,
-            })
-    )
+pub fn ifr_inconsistent_if(input: &[u8]) -> nom8::IResult<&[u8], IfrInconsistentIf> {
+    let (input, esid) = nom8::number::complete::le_u16(input)?;
+    Ok((input, IfrInconsistentIf {
+        ErrorStringId: esid,
+    }))
 }
 
 //
@@ -1409,16 +1504,13 @@ pub struct IfrEqIdVal {
     pub Value: u16,
 }
 
-pub fn ifr_eq_id_val(input: &[u8]) -> IResult<&[u8], IfrEqIdVal> {
-    do_parse!(
-        input,
-        qid: le_u16
-            >> val: le_u16
-            >> (IfrEqIdVal {
-                QuestionId: qid,
-                Value: val,
-            })
-    )
+pub fn ifr_eq_id_val(input: &[u8]) -> nom8::IResult<&[u8], IfrEqIdVal> {
+    let (input, qid) = nom8::number::complete::le_u16(input)?;
+    let (input, val) = nom8::number::complete::le_u16(input)?;
+    Ok((input, IfrEqIdVal {
+        QuestionId: qid,
+        Value: val,
+    }))
 }
 
 //
@@ -1430,16 +1522,13 @@ pub struct IfrEqIdId {
     pub OtherQuestionId: u16,
 }
 
-pub fn ifr_eq_id_id(input: &[u8]) -> IResult<&[u8], IfrEqIdId> {
-    do_parse!(
-        input,
-        qid: le_u16
-            >> oid: le_u16
-            >> (IfrEqIdId {
-                QuestionId: qid,
-                OtherQuestionId: oid,
-            })
-    )
+pub fn ifr_eq_id_id(input: &[u8]) -> nom8::IResult<&[u8], IfrEqIdId> {
+    let (input, qid) = nom8::number::complete::le_u16(input)?;
+    let (input, oid) = nom8::number::complete::le_u16(input)?;
+    Ok((input, IfrEqIdId {
+        QuestionId: qid,
+        OtherQuestionId: oid,
+    }))
 }
 
 //
@@ -1451,17 +1540,14 @@ pub struct IfrEqIdValList {
     pub Values: Vec<u16>,
 }
 
-pub fn ifr_eq_id_val_list(input: &[u8]) -> IResult<&[u8], IfrEqIdValList> {
-    do_parse!(
-        input,
-        qid: le_u16
-            >> len: le_u16
-            >> val: count!(le_u16, len as usize)
-            >> (IfrEqIdValList {
-                QuestionId: qid,
-                Values: val,
-            })
-    )
+pub fn ifr_eq_id_val_list(input: &[u8]) -> nom8::IResult<&[u8], IfrEqIdValList> {
+    let (input, qid) = nom8::number::complete::le_u16(input)?;
+    let (input, len) = nom8::number::complete::le_u16(input)?;
+    let (input, val) = nom8::multi::count(nom8::number::complete::le_u16, len as usize).parse(input)?;
+    Ok((input, IfrEqIdValList {
+        QuestionId: qid,
+        Values: val,
+    }))
 }
 
 //0x15 => IfrOpcode::And
@@ -1476,8 +1562,11 @@ pub struct IfrRule {
     pub RuleId: u8,
 }
 
-pub fn ifr_rule(input: &[u8]) -> IResult<&[u8], IfrRule> {
-    do_parse!(input, rid: le_u8 >> (IfrRule { RuleId: rid }))
+pub fn ifr_rule(input: &[u8]) -> nom8::IResult<&[u8], IfrRule> {
+    let (input, rid) = nom8::number::complete::le_u8(input)?;
+    Ok((input, IfrRule {
+        RuleId: rid,
+    }))
 }
 
 //0x19 => IfrOpcode::GrayOutIf
@@ -1496,26 +1585,23 @@ pub struct IfrDate {
     pub Flags: u8,
 }
 
-pub fn ifr_date(input: &[u8]) -> IResult<&[u8], IfrDate> {
-    do_parse!(
-        input,
-        psid: le_u16
-            >> hsid: le_u16
-            >> qid: le_u16
-            >> vsid: le_u16
-            >> vsin: le_u16
-            >> qf: le_u8
-            >> f: le_u8
-            >> (IfrDate {
-                PromptStringId: psid,
-                HelpStringId: hsid,
-                QuestionId: qid,
-                VarStoreId: vsid,
-                VarStoreInfo: vsin,
-                QuestionFlags: qf,
-                Flags: f,
-            })
-    )
+pub fn ifr_date(input: &[u8]) -> nom8::IResult<&[u8], IfrDate> {
+    let (input, psid) = nom8::number::complete::le_u16(input)?;
+    let (input, hsid) = nom8::number::complete::le_u16(input)?;
+    let (input, qid) = nom8::number::complete::le_u16(input)?;
+    let (input, vsid) = nom8::number::complete::le_u16(input)?;
+    let (input, vsin) = nom8::number::complete::le_u16(input)?;
+    let (input, qf) = nom8::number::complete::le_u8(input)?;
+    let (input, f) = nom8::number::complete::le_u8(input)?;
+    Ok((input, IfrDate {
+        PromptStringId: psid,
+        HelpStringId: hsid,
+        QuestionId: qid,
+        VarStoreId: vsid,
+        VarStoreInfo: vsin,
+        QuestionFlags: qf,
+        Flags: f,
+    }))
 }
 
 //
@@ -1532,26 +1618,23 @@ pub struct IfrTime {
     pub Flags: u8,
 }
 
-pub fn ifr_time(input: &[u8]) -> IResult<&[u8], IfrTime> {
-    do_parse!(
-        input,
-        psid: le_u16
-            >> hsid: le_u16
-            >> qid: le_u16
-            >> vsid: le_u16
-            >> vsin: le_u16
-            >> qf: le_u8
-            >> f: le_u8
-            >> (IfrTime {
-                PromptStringId: psid,
-                HelpStringId: hsid,
-                QuestionId: qid,
-                VarStoreId: vsid,
-                VarStoreInfo: vsin,
-                QuestionFlags: qf,
-                Flags: f,
-            })
-    )
+pub fn ifr_time(input: &[u8]) -> nom8::IResult<&[u8], IfrTime> {
+    let (input, psid) = nom8::number::complete::le_u16(input)?;
+    let (input, hsid) = nom8::number::complete::le_u16(input)?;
+    let (input, qid) = nom8::number::complete::le_u16(input)?;
+    let (input, vsid) = nom8::number::complete::le_u16(input)?;
+    let (input, vsin) = nom8::number::complete::le_u16(input)?;
+    let (input, qf) = nom8::number::complete::le_u8(input)?;
+    let (input, f) = nom8::number::complete::le_u8(input)?;
+    Ok((input, IfrTime {
+        PromptStringId: psid,
+        HelpStringId: hsid,
+        QuestionId: qid,
+        VarStoreId: vsid,
+        VarStoreInfo: vsin,
+        QuestionFlags: qf,
+        Flags: f,
+    }))
 }
 
 //
@@ -1570,30 +1653,27 @@ pub struct IfrString {
     pub Flags: u8,
 }
 
-pub fn ifr_string(input: &[u8]) -> IResult<&[u8], IfrString> {
-    do_parse!(
-        input,
-        psid: le_u16
-            >> hsid: le_u16
-            >> qid: le_u16
-            >> vsid: le_u16
-            >> vsin: le_u16
-            >> qf: le_u8
-            >> ms: le_u8
-            >> xs: le_u8
-            >> f: le_u8
-            >> (IfrString {
-                PromptStringId: psid,
-                HelpStringId: hsid,
-                QuestionId: qid,
-                VarStoreId: vsid,
-                VarStoreInfo: vsin,
-                QuestionFlags: qf,
-                MinSize: ms,
-                MaxSize: xs,
-                Flags: f
-            })
-    )
+pub fn ifr_string(input: &[u8]) -> nom8::IResult<&[u8], IfrString> {
+    let (input, psid) = nom8::number::complete::le_u16(input)?;
+    let (input, hsid) = nom8::number::complete::le_u16(input)?;
+    let (input, qid) = nom8::number::complete::le_u16(input)?;
+    let (input, vsid) = nom8::number::complete::le_u16(input)?;
+    let (input, vsin) = nom8::number::complete::le_u16(input)?;
+    let (input, qf) = nom8::number::complete::le_u8(input)?;
+    let (input, ms) = nom8::number::complete::le_u8(input)?;
+    let (input, xs) = nom8::number::complete::le_u8(input)?;
+    let (input, f) = nom8::number::complete::le_u8(input)?;
+    Ok((input, IfrString {
+        PromptStringId: psid,
+        HelpStringId: hsid,
+        QuestionId: qid,
+        VarStoreId: vsid,
+        VarStoreInfo: vsin,
+        QuestionFlags: qf,
+        MinSize: ms,
+        MaxSize: xs,
+        Flags: f,
+    }))
 }
 
 //
@@ -1604,14 +1684,11 @@ pub struct IfrRefresh {
     pub RefreshInterval: u8,
 }
 
-pub fn ifr_refresh(input: &[u8]) -> IResult<&[u8], IfrRefresh> {
-    do_parse!(
-        input,
-        ri: le_u8
-            >> (IfrRefresh {
-                RefreshInterval: ri,
-            })
-    )
+pub fn ifr_refresh(input: &[u8]) -> nom8::IResult<&[u8], IfrRefresh> {
+    let (input, ri) = nom8::number::complete::le_u8(input)?;
+    Ok((input, IfrRefresh {
+        RefreshInterval: ri,
+    }))
 }
 
 //0x1E => IfrOpcode::DisableIf
@@ -1624,8 +1701,11 @@ pub struct IfrAnimation {
     pub AnimationId: u16,
 }
 
-pub fn ifr_animation(input: &[u8]) -> IResult<&[u8], IfrAnimation> {
-    do_parse!(input, aid: le_u16 >> (IfrAnimation { AnimationId: aid }))
+pub fn ifr_animation(input: &[u8]) -> nom8::IResult<&[u8], IfrAnimation> {
+    let (input, aid) = nom8::number::complete::le_u16(input)?;
+    Ok((input, IfrAnimation {
+        AnimationId: aid,
+    }))
 }
 
 //0x20 => IfrOpcode::ToLower
@@ -1647,28 +1727,25 @@ pub struct IfrOrderedList {
     pub Flags: u8,
 }
 
-pub fn ifr_ordered_list(input: &[u8]) -> IResult<&[u8], IfrOrderedList> {
-    do_parse!(
-        input,
-        psid: le_u16
-            >> hsid: le_u16
-            >> qid: le_u16
-            >> vsid: le_u16
-            >> vsin: le_u16
-            >> qf: le_u8
-            >> mc: le_u8
-            >> f: le_u8
-            >> (IfrOrderedList {
-                PromptStringId: psid,
-                HelpStringId: hsid,
-                QuestionId: qid,
-                VarStoreId: vsid,
-                VarStoreInfo: vsin,
-                QuestionFlags: qf,
-                MaxContainers: mc,
-                Flags: f,
-            })
-    )
+pub fn ifr_ordered_list(input: &[u8]) -> nom8::IResult<&[u8], IfrOrderedList> {
+    let (input, psid) = nom8::number::complete::le_u16(input)?;
+    let (input, hsid) = nom8::number::complete::le_u16(input)?;
+    let (input, qid) = nom8::number::complete::le_u16(input)?;
+    let (input, vsid) = nom8::number::complete::le_u16(input)?;
+    let (input, vsin) = nom8::number::complete::le_u16(input)?;
+    let (input, qf) = nom8::number::complete::le_u8(input)?;
+    let (input, mc) = nom8::number::complete::le_u8(input)?;
+    let (input, f) = nom8::number::complete::le_u8(input)?;
+    Ok((input, IfrOrderedList {
+        PromptStringId: psid,
+        HelpStringId: hsid,
+        QuestionId: qid,
+        VarStoreId: vsid,
+        VarStoreInfo: vsin,
+        QuestionFlags: qf,
+        MaxContainers: mc,
+        Flags: f,
+    }))
 }
 
 //
@@ -1682,20 +1759,20 @@ pub struct IfrVarStore {
     pub Name: String,
 }
 
-pub fn ifr_var_store(input: &[u8]) -> IResult<&[u8], IfrVarStore> {
-    do_parse!(
-        input,
-        g: guid
-            >> vsid: le_u16
-            >> size: le_u16
-            >> name: take_until_and_consume!("\x00")
-            >> (IfrVarStore {
-                Guid: g,
-                VarStoreId: vsid,
-                Size: size,
-                Name: String::from_utf8_lossy(name).to_string(),
-            })
-    )
+pub fn ifr_var_store(input: &[u8]) -> nom8::IResult<&[u8], IfrVarStore> {
+    let (input, g) = guid(input)?;
+    let (input, vsid) = nom8::number::complete::le_u16(input)?;
+    let (input, size) = nom8::number::complete::le_u16(input)?;
+    // take_until_and_consume!("\x00"): bytes before the NUL, and the NUL itself
+    // is consumed too.
+    let (input, name) = nom8::bytes::complete::take_until(&b"\x00"[..]).parse(input)?;
+    let (input, _) = nom8::bytes::complete::take(1usize).parse(input)?;
+    Ok((input, IfrVarStore {
+        Guid: g,
+        VarStoreId: vsid,
+        Size: size,
+        Name: String::from_utf8_lossy(name).to_string(),
+    }))
 }
 
 //
@@ -1707,16 +1784,13 @@ pub struct IfrVarStoreNameValue {
     pub Guid: Guid,
 }
 
-pub fn ifr_var_store_name_value(input: &[u8]) -> IResult<&[u8], IfrVarStoreNameValue> {
-    do_parse!(
-        input,
-        vsid: le_u16
-            >> g: guid
-            >> (IfrVarStoreNameValue {
-                VarStoreId: vsid,
-                Guid: g,
-            })
-    )
+pub fn ifr_var_store_name_value(input: &[u8]) -> nom8::IResult<&[u8], IfrVarStoreNameValue> {
+    let (input, vsid) = nom8::number::complete::le_u16(input)?;
+    let (input, g) = guid(input)?;
+    Ok((input, IfrVarStoreNameValue {
+        VarStoreId: vsid,
+        Guid: g,
+    }))
 }
 
 //
@@ -1731,23 +1805,28 @@ pub struct IfrVarStoreEfi {
     pub Name: Option<String>,
 }
 
-pub fn ifr_var_store_efi(input: &[u8]) -> IResult<&[u8], IfrVarStoreEfi> {
-    do_parse!(
-        input,
-        r: peek!(rest)
-            >> vsid: le_u16
-            >> g: guid
-            >> atr: le_u32
-            >> size: cond_with_error!(r.len() >= 24, le_u16)
-            >> name: cond_with_error!(r.len() >= 26, take_until_and_consume!("\x00"))
-            >> (IfrVarStoreEfi {
-                VarStoreId: vsid,
-                Guid: g,
-                Attributes: atr,
-                Size: size,
-                Name: name.map(|n| String::from_utf8_lossy(n).to_string())
-            })
-    )
+pub fn ifr_var_store_efi(input: &[u8]) -> nom8::IResult<&[u8], IfrVarStoreEfi> {
+    // peek!(rest) bound once at entry; cond thresholds use that snapshot.
+    let remaining = input.len();
+    let (input, vsid) = nom8::number::complete::le_u16(input)?;
+    let (input, g) = guid(input)?;
+    let (input, atr) = nom8::number::complete::le_u32(input)?;
+    let (input, size) = nom8::combinator::cond(remaining >= 24, nom8::number::complete::le_u16).parse(input)?;
+    // cond_with_error!(remaining >= 26, take_until_and_consume!("\x00"))
+    let (input, name) = if remaining >= 26 {
+        let (i, n) = nom8::bytes::complete::take_until(&b"\x00"[..]).parse(input)?;
+        let (i, _) = nom8::bytes::complete::take(1usize).parse(i)?;
+        (i, Some(n))
+    } else {
+        (input, None)
+    };
+    Ok((input, IfrVarStoreEfi {
+        VarStoreId: vsid,
+        Guid: g,
+        Attributes: atr,
+        Size: size,
+        Name: name.map(|n| String::from_utf8_lossy(n).to_string())
+    }))
 }
 
 //
@@ -1758,14 +1837,11 @@ pub struct IfrVarStoreDevice {
     pub DevicePathStringId: u16,
 }
 
-pub fn ifr_var_store_device(input: &[u8]) -> IResult<&[u8], IfrVarStoreDevice> {
-    do_parse!(
-        input,
-        dp: le_u16
-            >> (IfrVarStoreDevice {
-                DevicePathStringId: dp,
-            })
-    )
+pub fn ifr_var_store_device(input: &[u8]) -> nom8::IResult<&[u8], IfrVarStoreDevice> {
+    let (input, dp) = nom8::number::complete::le_u16(input)?;
+    Ok((input, IfrVarStoreDevice {
+        DevicePathStringId: dp,
+    }))
 }
 
 //0x28 => IfrOpcode::Version
@@ -1782,18 +1858,15 @@ pub struct IfrGet {
     pub VarStoreType: u8,
 }
 
-pub fn ifr_get(input: &[u8]) -> IResult<&[u8], IfrGet> {
-    do_parse!(
-        input,
-        vsid: le_u16
-            >> vsin: le_u16
-            >> vst: le_u8
-            >> (IfrGet {
-                VarStoreId: vsid,
-                VarStoreInfo: vsin,
-                VarStoreType: vst,
-            })
-    )
+pub fn ifr_get(input: &[u8]) -> nom8::IResult<&[u8], IfrGet> {
+    let (input, vsid) = nom8::number::complete::le_u16(input)?;
+    let (input, vsin) = nom8::number::complete::le_u16(input)?;
+    let (input, vst) = nom8::number::complete::le_u8(input)?;
+    Ok((input, IfrGet {
+        VarStoreId: vsid,
+        VarStoreInfo: vsin,
+        VarStoreType: vst,
+    }))
 }
 
 //
@@ -1806,18 +1879,15 @@ pub struct IfrSet {
     pub VarStoreType: u8,
 }
 
-pub fn ifr_set(input: &[u8]) -> IResult<&[u8], IfrSet> {
-    do_parse!(
-        input,
-        vsid: le_u16
-            >> vsin: le_u16
-            >> vst: le_u8
-            >> (IfrSet {
-                VarStoreId: vsid,
-                VarStoreInfo: vsin,
-                VarStoreType: vst,
-            })
-    )
+pub fn ifr_set(input: &[u8]) -> nom8::IResult<&[u8], IfrSet> {
+    let (input, vsid) = nom8::number::complete::le_u16(input)?;
+    let (input, vsin) = nom8::number::complete::le_u16(input)?;
+    let (input, vst) = nom8::number::complete::le_u8(input)?;
+    Ok((input, IfrSet {
+        VarStoreId: vsid,
+        VarStoreInfo: vsin,
+        VarStoreType: vst,
+    }))
 }
 
 //
@@ -1828,8 +1898,11 @@ pub struct IfrRuleRef {
     pub RuleId: u8,
 }
 
-pub fn ifr_rule_ref(input: &[u8]) -> IResult<&[u8], IfrRuleRef> {
-    do_parse!(input, rid: le_u8 >> (IfrRuleRef { RuleId: rid }))
+pub fn ifr_rule_ref(input: &[u8]) -> nom8::IResult<&[u8], IfrRuleRef> {
+    let (input, rid) = nom8::number::complete::le_u8(input)?;
+    Ok((input, IfrRuleRef {
+        RuleId: rid,
+    }))
 }
 
 //
@@ -1840,8 +1913,11 @@ pub struct IfrQuestionRef1 {
     pub QuestionId: u16,
 }
 
-pub fn ifr_question_ref_1(input: &[u8]) -> IResult<&[u8], IfrQuestionRef1> {
-    do_parse!(input, qid: le_u16 >> (IfrQuestionRef1 { QuestionId: qid }))
+pub fn ifr_question_ref_1(input: &[u8]) -> nom8::IResult<&[u8], IfrQuestionRef1> {
+    let (input, qid) = nom8::number::complete::le_u16(input)?;
+    Ok((input, IfrQuestionRef1 {
+        QuestionId: qid,
+    }))
 }
 
 //0x41 => IfrOpcode::QuestionRef2
@@ -1854,8 +1930,11 @@ pub struct IfrUint8 {
     pub Value: u8,
 }
 
-pub fn ifr_uint8(input: &[u8]) -> IResult<&[u8], IfrUint8> {
-    do_parse!(input, u: le_u8 >> (IfrUint8 { Value: u }))
+pub fn ifr_uint8(input: &[u8]) -> nom8::IResult<&[u8], IfrUint8> {
+    let (input, u) = nom8::number::complete::le_u8(input)?;
+    Ok((input, IfrUint8 {
+        Value: u,
+    }))
 }
 
 //
@@ -1866,8 +1945,11 @@ pub struct IfrUint16 {
     pub Value: u16,
 }
 
-pub fn ifr_uint16(input: &[u8]) -> IResult<&[u8], IfrUint16> {
-    do_parse!(input, u: le_u16 >> (IfrUint16 { Value: u }))
+pub fn ifr_uint16(input: &[u8]) -> nom8::IResult<&[u8], IfrUint16> {
+    let (input, u) = nom8::number::complete::le_u16(input)?;
+    Ok((input, IfrUint16 {
+        Value: u,
+    }))
 }
 
 //
@@ -1878,8 +1960,11 @@ pub struct IfrUint32 {
     pub Value: u32,
 }
 
-pub fn ifr_uint32(input: &[u8]) -> IResult<&[u8], IfrUint32> {
-    do_parse!(input, u: le_u32 >> (IfrUint32 { Value: u }))
+pub fn ifr_uint32(input: &[u8]) -> nom8::IResult<&[u8], IfrUint32> {
+    let (input, u) = nom8::number::complete::le_u32(input)?;
+    Ok((input, IfrUint32 {
+        Value: u,
+    }))
 }
 
 //
@@ -1890,8 +1975,11 @@ pub struct IfrUint64 {
     pub Value: u64,
 }
 
-pub fn ifr_uint64(input: &[u8]) -> IResult<&[u8], IfrUint64> {
-    do_parse!(input, u: le_u64 >> (IfrUint64 { Value: u }))
+pub fn ifr_uint64(input: &[u8]) -> nom8::IResult<&[u8], IfrUint64> {
+    let (input, u) = nom8::number::complete::le_u64(input)?;
+    Ok((input, IfrUint64 {
+        Value: u,
+    }))
 }
 
 //0x46 => IfrOpcode::True
@@ -1906,8 +1994,11 @@ pub struct IfrToString {
     pub Format: u8,
 }
 
-pub fn ifr_to_string(input: &[u8]) -> IResult<&[u8], IfrToString> {
-    do_parse!(input, f: le_u8 >> (IfrToString { Format: f }))
+pub fn ifr_to_string(input: &[u8]) -> nom8::IResult<&[u8], IfrToString> {
+    let (input, f) = nom8::number::complete::le_u8(input)?;
+    Ok((input, IfrToString {
+        Format: f,
+    }))
 }
 
 //0x4A => IfrOpcode::ToBoolean
@@ -1921,8 +2012,11 @@ pub struct IfrFind {
     pub Format: u8,
 }
 
-pub fn ifr_find(input: &[u8]) -> IResult<&[u8], IfrFind> {
-    do_parse!(input, f: le_u8 >> (IfrFind { Format: f }))
+pub fn ifr_find(input: &[u8]) -> nom8::IResult<&[u8], IfrFind> {
+    let (input, f) = nom8::number::complete::le_u8(input)?;
+    Ok((input, IfrFind {
+        Format: f,
+    }))
 }
 
 //0x4D => IfrOpcode::Token
@@ -1935,8 +2029,11 @@ pub struct IfrStringRef1 {
     pub StringId: u16,
 }
 
-pub fn ifr_string_ref_1(input: &[u8]) -> IResult<&[u8], IfrStringRef1> {
-    do_parse!(input, sid: le_u16 >> (IfrStringRef1 { StringId: sid }))
+pub fn ifr_string_ref_1(input: &[u8]) -> nom8::IResult<&[u8], IfrStringRef1> {
+    let (input, sid) = nom8::number::complete::le_u16(input)?;
+    Ok((input, IfrStringRef1 {
+        StringId: sid,
+    }))
 }
 
 //0x4F => IfrOpcode::StringRef2
@@ -1951,17 +2048,15 @@ pub struct IfrQuestionRef3 {
     pub QuestionGuid: Option<Guid>,
 }
 
-pub fn ifr_question_ref_3(input: &[u8]) -> IResult<&[u8], IfrQuestionRef3> {
-    do_parse!(
-        input,
-        r: peek!(rest)
-            >> dpid: cond_with_error!(r.len() >= 2, le_u16)
-            >> qg: cond_with_error!(r.len() >= 2 + 16, guid)
-            >> (IfrQuestionRef3 {
-                DevicePathId: dpid,
-                QuestionGuid: qg,
-            })
-    )
+pub fn ifr_question_ref_3(input: &[u8]) -> nom8::IResult<&[u8], IfrQuestionRef3> {
+    // peek!(rest) bound once at entry; thresholds already cumulative/correct.
+    let remaining = input.len();
+    let (input, dpid) = nom8::combinator::cond(remaining >= 2, nom8::number::complete::le_u16).parse(input)?;
+    let (input, qg) = nom8::combinator::cond(remaining >= 2 + 16, guid).parse(input)?;
+    Ok((input, IfrQuestionRef3 {
+        DevicePathId: dpid,
+        QuestionGuid: qg,
+    }))
 }
 
 //0x52 => IfrOpcode::Zero
@@ -1980,8 +2075,11 @@ pub struct IfrSpan {
     pub Flags: u8,
 }
 
-pub fn ifr_span(input: &[u8]) -> IResult<&[u8], IfrSpan> {
-    do_parse!(input, f: le_u8 >> (IfrSpan { Flags: f }))
+pub fn ifr_span(input: &[u8]) -> nom8::IResult<&[u8], IfrSpan> {
+    let (input, f) = nom8::number::complete::le_u8(input)?;
+    Ok((input, IfrSpan {
+        Flags: f,
+    }))
 }
 
 //0x5A => IfrOpcode::Value
@@ -1995,16 +2093,13 @@ pub struct IfrDefault {
     pub Value: IfrTypeValue,
 }
 
-pub fn ifr_default(input: &[u8]) -> IResult<&[u8], IfrDefault> {
-    do_parse!(
-        input,
-        did: le_u16
-            >> val: ifr_type_value
-            >> (IfrDefault {
-                DefaultId: did,
-                Value: val
-            })
-    )
+pub fn ifr_default(input: &[u8]) -> nom8::IResult<&[u8], IfrDefault> {
+    let (input, did) = nom8::number::complete::le_u16(input)?;
+    let (input, val) = ifr_type_value(input)?;
+    Ok((input, IfrDefault {
+        DefaultId: did,
+        Value: val
+    }))
 }
 
 //
@@ -2016,16 +2111,13 @@ pub struct IfrDefaultStore {
     pub DefaultId: u16,
 }
 
-pub fn ifr_default_store(input: &[u8]) -> IResult<&[u8], IfrDefaultStore> {
-    do_parse!(
-        input,
-        nsid: le_u16
-            >> did: le_u16
-            >> (IfrDefaultStore {
-                NameStringId: nsid,
-                DefaultId: did,
-            })
-    )
+pub fn ifr_default_store(input: &[u8]) -> nom8::IResult<&[u8], IfrDefaultStore> {
+    let (input, nsid) = nom8::number::complete::le_u16(input)?;
+    let (input, did) = nom8::number::complete::le_u16(input)?;
+    Ok((input, IfrDefaultStore {
+        NameStringId: nsid,
+        DefaultId: did,
+    }))
 }
 
 //
@@ -2037,16 +2129,13 @@ pub struct IfrFormMapMethod {
     pub MethodIdentifier: Guid,
 }
 
-pub fn ifr_form_map_method(input: &[u8]) -> IResult<&[u8], IfrFormMapMethod> {
-    do_parse!(
-        input,
-        mtl: le_u16
-            >> mid: guid
-            >> (IfrFormMapMethod {
-                MethodTitleId: mtl,
-                MethodIdentifier: mid,
-            })
-    )
+pub fn ifr_form_map_method(input: &[u8]) -> nom8::IResult<&[u8], IfrFormMapMethod> {
+    let (input, mtl) = nom8::number::complete::le_u16(input)?;
+    let (input, mid) = guid(input)?;
+    Ok((input, IfrFormMapMethod {
+        MethodTitleId: mtl,
+        MethodIdentifier: mid,
+    }))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2055,16 +2144,14 @@ pub struct IfrFormMap {
     pub Methods: Vec<IfrFormMapMethod>,
 }
 
-pub fn ifr_form_map(input: &[u8]) -> IResult<&[u8], IfrFormMap> {
-    do_parse!(
-        input,
-        fid: le_u16
-            >> mv: many1!(complete!(ifr_form_map_method))
-            >> (IfrFormMap {
-                FormId: fid,
-                Methods: mv,
-            })
-    )
+pub fn ifr_form_map(input: &[u8]) -> nom8::IResult<&[u8], IfrFormMap> {
+    let (input, fid) = nom8::number::complete::le_u16(input)?;
+    // many1!(complete!(p)): keep parsing until the first failure; at least one.
+    let (input, mv) = nom8::multi::many1(nom8::combinator::complete(ifr_form_map_method)).parse(input)?;
+    Ok((input, IfrFormMap {
+        FormId: fid,
+        Methods: mv,
+    }))
 }
 
 //0x5E => IfrOpcode::Catenate
@@ -2078,8 +2165,10 @@ pub struct IfrGuid<'a> {
     pub Data: &'a [u8],
 }
 
-pub fn ifr_guid(input: &[u8]) -> IResult<&[u8], IfrGuid<'_>> {
-    do_parse!(input, g: guid >> d: rest >> (IfrGuid { Guid: g, Data: d }))
+pub fn ifr_guid(input: &[u8]) -> nom8::IResult<&[u8], IfrGuid<'_>> {
+    let (input, g) = guid(input)?;
+    let d = input; // rest
+    Ok((&input[input.len()..], IfrGuid { Guid: g, Data: d }))
 }
 
 // EDK2 GUID types
@@ -2119,16 +2208,13 @@ pub struct IfrGuidEdk2<'a> {
     pub Data: &'a [u8],
 }
 
-pub fn ifr_guid_edk2(input: &[u8]) -> IResult<&[u8], IfrGuidEdk2<'_>> {
-    do_parse!(
-        input,
-        e: le_u8
-            >> d: rest
-            >> (IfrGuidEdk2 {
-                ExtendedOpCode: IfrEdk2ExtendOpCode::from(e),
-                Data: d
-            })
-    )
+pub fn ifr_guid_edk2(input: &[u8]) -> nom8::IResult<&[u8], IfrGuidEdk2<'_>> {
+    let (input, e) = nom8::number::complete::le_u8(input)?;
+    let d = input; // rest
+    Ok((&input[input.len()..], IfrGuidEdk2 {
+        ExtendedOpCode: IfrEdk2ExtendOpCode::from(e),
+        Data: d
+    }))
 }
 // Label, Timeout, Class and Subclass all have one u16 as Data
 
@@ -2139,18 +2225,15 @@ pub struct IfrGuidEdk2Banner {
     pub Alignment: u8,
 }
 
-pub fn ifr_guid_edk2_banner(input: &[u8]) -> IResult<&[u8], IfrGuidEdk2Banner> {
-    do_parse!(
-        input,
-        t: le_u16
-            >> l: le_u16
-            >> a: le_u8
-            >> (IfrGuidEdk2Banner {
-                TitleId: t,
-                LineNumber: l,
-                Alignment: a
-            })
-    )
+pub fn ifr_guid_edk2_banner(input: &[u8]) -> nom8::IResult<&[u8], IfrGuidEdk2Banner> {
+    let (input, t) = nom8::number::complete::le_u16(input)?;
+    let (input, l) = nom8::number::complete::le_u16(input)?;
+    let (input, a) = nom8::number::complete::le_u8(input)?;
+    Ok((input, IfrGuidEdk2Banner {
+        TitleId: t,
+        LineNumber: l,
+        Alignment: a
+    }))
 }
 
 //EDK1 GUID types
@@ -2185,18 +2268,15 @@ pub struct IfrGuidEdk<'a> {
     pub Data: &'a [u8],
 }
 
-pub fn ifr_guid_edk(input: &[u8]) -> IResult<&[u8], IfrGuidEdk<'_>> {
-    do_parse!(
-        input,
-        e: le_u8
-            >> t: le_u16
-            >> d: rest
-            >> (IfrGuidEdk {
-                ExtendedOpCode: IfrEdkExtendOpCode::from(e),
-                QuestionId: t,
-                Data: d,
-            })
-    )
+pub fn ifr_guid_edk(input: &[u8]) -> nom8::IResult<&[u8], IfrGuidEdk<'_>> {
+    let (input, e) = nom8::number::complete::le_u8(input)?;
+    let (input, t) = nom8::number::complete::le_u16(input)?;
+    let d = input; // rest
+    Ok((&input[input.len()..], IfrGuidEdk {
+        ExtendedOpCode: IfrEdkExtendOpCode::from(e),
+        QuestionId: t,
+        Data: d,
+    }))
 }
 // VarEqName has NameId as Data
 
@@ -2208,8 +2288,9 @@ pub struct IfrSecurity {
     pub Guid: Guid,
 }
 
-pub fn ifr_security(input: &[u8]) -> IResult<&[u8], IfrSecurity> {
-    do_parse!(input, g: guid >> (IfrSecurity { Guid: g }))
+pub fn ifr_security(input: &[u8]) -> nom8::IResult<&[u8], IfrSecurity> {
+    let (input, g) = guid(input)?;
+    Ok((input, IfrSecurity { Guid: g }))
 }
 
 //0x61 => IfrOpcode::ModalTag
@@ -2222,8 +2303,9 @@ pub struct IfrRefreshId {
     pub Guid: Guid,
 }
 
-pub fn ifr_refresh_id(input: &[u8]) -> IResult<&[u8], IfrRefreshId> {
-    do_parse!(input, g: guid >> (IfrRefreshId { Guid: g }))
+pub fn ifr_refresh_id(input: &[u8]) -> nom8::IResult<&[u8], IfrRefreshId> {
+    let (input, g) = guid(input)?;
+    Ok((input, IfrRefreshId { Guid: g }))
 }
 
 //
@@ -2235,16 +2317,13 @@ pub struct IfrWarningIf {
     pub Timeout: u8,
 }
 
-pub fn ifr_warning_if(input: &[u8]) -> IResult<&[u8], IfrWarningIf> {
-    do_parse!(
-        input,
-        wsid: le_u16
-            >> t: le_u8
-            >> (IfrWarningIf {
-                WarningStringId: wsid,
-                Timeout: t,
-            })
-    )
+pub fn ifr_warning_if(input: &[u8]) -> nom8::IResult<&[u8], IfrWarningIf> {
+    let (input, wsid) = nom8::number::complete::le_u16(input)?;
+    let (input, t) = nom8::number::complete::le_u8(input)?;
+    Ok((input, IfrWarningIf {
+        WarningStringId: wsid,
+        Timeout: t,
+    }))
 }
 
 //
@@ -2255,6 +2334,709 @@ pub struct IfrMatch2 {
     pub Guid: Guid,
 }
 
-pub fn ifr_match_2(input: &[u8]) -> IResult<&[u8], IfrMatch2> {
-    do_parse!(input, g: guid >> (IfrMatch2 { Guid: g }))
+pub fn ifr_match_2(input: &[u8]) -> nom8::IResult<&[u8], IfrMatch2> {
+    let (input, g) = guid(input)?;
+    Ok((input, IfrMatch2 { Guid: g }))
 }
+
+//
+// Phase 1: parsing moved out of main.rs (behavior preserved)
+//
+pub fn sibt_skip2(input: &[u8]) -> nom8::IResult<&[u8], u16> {
+    let (input, v) = nom8::number::complete::le_u16(input)?;
+    Ok((input, v))
+}
+
+pub fn sibt_skip1(input: &[u8]) -> nom8::IResult<&[u8], u16> {
+    let (input, v) = nom8::number::complete::le_u8(input)?;
+    Ok((input, v as u16))
+}
+
+pub fn edk_name_id(input: &[u8]) -> nom8::IResult<&[u8], u16> {
+    let (input, lo) = nom8::number::complete::le_u8(input)?;
+    let (input, hi) = nom8::number::complete::le_u8(input)?;
+    Ok((input, hi as u16 * 100 + lo as u16))
+}
+
+// Phase 1: SIBT consumer moved out of main.rs (behavior preserved)
+pub fn sibt_string_map(sibt_blocks: &[HiiSibtBlock]) -> HashMap<u16, String> {
+    let mut string_id_map = HashMap::new();
+        string_id_map.insert(0_u16, String::new());
+        let mut current_string_index = 1;
+        for block in sibt_blocks {
+            match block.Type {
+                // 0x00: End
+                HiiSibtType::End => {}
+                // 0x10: StringScsu
+                HiiSibtType::StringScsu => {
+                    if let Ok((_, string)) =
+                        sibt_string_scsu(block.data_or_empty())
+                    {
+                        string_id_map.insert(current_string_index, string);
+                        current_string_index = current_string_index.wrapping_add(1);
+                    }
+                }
+                // 0x11: StringScsuFont
+                HiiSibtType::StringScsuFont => {
+                    if let Ok((_, string)) =
+                        sibt_string_scsu_font(block.data_or_empty())
+                    {
+                        string_id_map.insert(current_string_index, string);
+                        current_string_index = current_string_index.wrapping_add(1);
+                    }
+                }
+                // 0x12: StringsScsu
+                HiiSibtType::StringsScsu => {
+                    if let Ok((_, strings)) =
+                        sibt_strings_scsu(block.data_or_empty())
+                    {
+                        for string in strings {
+                            string_id_map.insert(current_string_index, string);
+                            current_string_index = current_string_index.wrapping_add(1);
+                        }
+                    }
+                }
+                // 0x13: StringsScsuFont
+                HiiSibtType::StringsScsuFont => {
+                    if let Ok((_, strings)) =
+                        sibt_strings_scsu_font(block.data_or_empty())
+                    {
+                        for string in strings {
+                            string_id_map.insert(current_string_index, string);
+                            current_string_index = current_string_index.wrapping_add(1);
+                        }
+                    }
+                }
+                // 0x14: StringUcs2
+                HiiSibtType::StringUcs2 => {
+                    if let Ok((_, string)) =
+                        sibt_string_ucs2(block.data_or_empty())
+                    {
+                        string_id_map.insert(current_string_index, string);
+                        current_string_index = current_string_index.wrapping_add(1);
+                    }
+                }
+                // 0x15: StringUcs2Font
+                HiiSibtType::StringUcs2Font => {
+                    if let Ok((_, string)) =
+                        sibt_string_ucs2_font(block.data_or_empty())
+                    {
+                        string_id_map.insert(current_string_index, string);
+                        current_string_index = current_string_index.wrapping_add(1);
+                    }
+                }
+                // 0x16: StringsUcs2
+                HiiSibtType::StringsUcs2 => {
+                    if let Ok((_, strings)) =
+                        sibt_strings_ucs2(block.data_or_empty())
+                    {
+                        for string in strings {
+                            string_id_map.insert(current_string_index, string);
+                            current_string_index = current_string_index.wrapping_add(1);
+                        }
+                    }
+                }
+                // 0x17: StringsUcs2Font
+                HiiSibtType::StringsUcs2Font => {
+                    if let Ok((_, strings)) =
+                        sibt_strings_ucs2_font(block.data_or_empty())
+                    {
+                        for string in strings {
+                            string_id_map.insert(current_string_index, string);
+                            current_string_index = current_string_index.wrapping_add(1);
+                        }
+                    }
+                }
+                // 0x20: Duplicate
+                HiiSibtType::Duplicate => {
+                    current_string_index = current_string_index.wrapping_add(1);
+                }
+                // 0x21: Skip2
+                                                HiiSibtType::Skip2 => {
+                    if let Ok((_, count)) = sibt_skip2(block.data_or_empty()) {
+                        current_string_index = current_string_index.wrapping_add(count);
+                    }
+                }
+                // 0x22: Skip1
+                                                HiiSibtType::Skip1 => {
+                    if let Ok((_, count)) = sibt_skip1(block.data_or_empty()) {
+                        current_string_index = current_string_index.wrapping_add(count);
+                    }
+                }
+                // Blocks below don't have any strings nor can they influence current_string_index
+                // No need to parse them here
+                // 0x30: Ext1
+                HiiSibtType::Ext1 => {}
+                // 0x31: Ext2
+                HiiSibtType::Ext2 => {}
+                // 0x32: Ext4
+                HiiSibtType::Ext4 => {}
+                // Unknown SIBT block is impossible, because parsing will fail on it due to it's unknown length
+                HiiSibtType::Unknown(_) => {}
+            }
+        }
+
+    string_id_map
+}
+#[cfg(test)]
+mod sibt_tests {
+    use super::*;
+
+    #[test]
+    fn sibt_0x11_data_includes_font_and_terminator() {
+        let block = b"\x11\x07\x41\x42\x00";
+        let (_, b) = hii_sibt_block(block).expect("0x11 block should parse");
+        assert_eq!(b.Data, Some(&b"\x07\x41\x42\x00"[..]),
+            "0x11 Data must be FontIdentifier + full null-terminated string (UEFI 2.11 §33.3.6.2.8)");
+    }
+
+    #[test]
+    fn sibt_0x12_data_includes_count_and_all_strings() {
+        let block = b"\x12\x02\x00\x43\x00\x44\x00";
+        let (_, b) = hii_sibt_block(block).expect("0x12 block should parse");
+        assert_eq!(b.Data, Some(&b"\x02\x00\x43\x00\x44\x00"[..]),
+            "0x12 Data must be StringCount + all strings (UEFI 2.11 §33.3.6.2.9)");
+    }
+
+    #[test]
+    fn sibt_0x13_arm_exists() {
+        let block = b"\x13\x07\x02\x00\x41\x00\x42\x00";
+        let result = hii_sibt_block(block);
+        assert!(result.is_ok(),
+            "0x13 STRINGS_SCSU_FONT must have an arm (UEFI 2.11 Table 33.17); got {:?}", result);
+    }
+}
+
+#[cfg(test)]
+mod sibt_ext_tests {
+    use super::*;
+
+    #[test]
+    fn sibt_ext1_data_includes_header_bytes() {
+        // Ext1: BlockType2(u8) + length(u8) + payload — UEFI 2.11 §33.3.6.2.3.
+        // Judge ruling: Length is the WHOLE block size (spec text + EDK2 FindStringBlock),
+        // so this well-formed block is 8 bytes with Length = 8 and 5 payload bytes.
+        let block = b"\x30\x01\x08\xaa\xbb\xcc\xdd\xee";
+        let (rest, b) = hii_sibt_block(block).expect("Ext1 block should parse");
+        assert!(rest.is_empty(), "stream must advance exactly Length (8) bytes");
+        assert_eq!(b.Data, Some(&b"\x01\x08\xaa\xbb\xcc\xdd\xee"[..]),
+            "Ext1 Data must be Length-1 bytes: BlockType2 + length + full payload (§33.3.6.2.3)");
+    }
+
+    #[test]
+    fn sibt_skip2_overflow_wraps_without_panicking() {
+        // Debug and release must agree: explicit wrapping instead of a debug-only panic.
+        let skip: &[u8] = b"\xff\xff";
+        let text: &[u8] = b"\x41\x00";
+        let blocks = vec![
+            HiiSibtBlock { Type: HiiSibtType::Skip2, Data: Some(skip) },
+            HiiSibtBlock { Type: HiiSibtType::StringScsu, Data: Some(text) },
+        ];
+        let map = sibt_string_map(&blocks);
+        assert!(map.values().any(|v| v == "A"), "string after Skip2 must still be recorded");
+    }
+}
+
+#[cfg(test)]
+mod ifr_tests {
+    use super::*;
+
+    #[test]
+    fn ifr_ref_full_optional_span_yields_device_path_id() {
+        // UEFI 2.11 §33.3.8.3.59 REF4: question header (11) + FormId(2) + QuestionId(2)
+        // + FormSetId(16) + DevicePath(2) = 33 bytes of op data; optional span = 22 bytes.
+        let mut data = vec![0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        data.extend_from_slice(&[0x04, 0x00]);   // FormId
+        data.extend_from_slice(&[0x05, 0x00]);   // RefQuestionId
+        data.extend_from_slice(&[0xaa; 16]);     // FormSetGuid
+        data.extend_from_slice(&[0x06, 0x00]);   // DevicePathId
+        let (_, r) = ifr_ref(&data).expect("full REF4 parses");
+        assert_eq!(r.DevicePathId, Some(0x0006),
+            "22-byte optional span must yield DevicePathId (UEFI 2.11 §33.3.8.3.59); off-by-two fix");
+    }
+
+    #[test]
+    fn zero_payload_op_data_is_empty_instead_of_panicking() {
+        let (_, op) = ifr_operation(b"\x0e\x02").expect("zero-payload op parses");
+        assert!(op.Data.is_none());
+        assert_eq!(op.data_or_empty(), &[][..],
+            "zero-payload op must yield an empty slice, not a panic (Task 3 ruling)");
+    }
+}
+
+#[cfg(test)]
+mod cluster_bc_tests {
+    use super::*;
+
+    #[test]
+    fn hii_ref_22_byte_span_yields_device_path_string_id() {
+        // Optional span QuestionId(2) + FormId(2) + FormSetGuid(16)
+        // + DevicePathStringId(2) = 22 bytes (UEFI 2.11 section 33.3.8.3.59).
+        let mut data = vec![0x01, 0x00];       // QuestionId
+        data.extend_from_slice(&[0x02, 0x00]); // FormId
+        data.extend_from_slice(&[0xaa; 16]);   // FormSetGuid
+        data.extend_from_slice(&[0x03, 0x00]); // DevicePathStringId
+        assert_eq!(data.len(), 22);
+        let (_, r) = hii_ref(&data).expect("full 22-byte HII ref span parses");
+        assert_eq!(r.QuestionId, Some(0x0001));
+        assert_eq!(r.FormId, Some(0x0002));
+        assert!(r.FormSetGuid.is_some());
+        assert_eq!(r.DevicePathStringId, Some(0x0003),
+            "22-byte optional span must yield DevicePathStringId; off-by-two fix (was 24)");
+    }
+}
+
+#[cfg(test)]
+mod cluster_d_tests {
+    use super::*;
+
+    fn tiano_guid_bytes() -> Vec<u8> {
+        // IFR_TIANO_GUID, little-endian serialization
+        vec![0x35, 0x17, 0x0b, 0x0f, 0xa0, 0x87, 0x93, 0x41,
+             0xb2, 0x66, 0x53, 0x8c, 0x38, 0xaf, 0x48, 0xce]
+    }
+
+    fn framework_guid_bytes() -> Vec<u8> {
+        // IFR_FRAMEWORK_GUID, little-endian serialization
+        vec![0x1a, 0x5d, 0xca, 0x31, 0x11, 0xd5, 0x31, 0x49,
+             0xb7, 0x82, 0xae, 0x6b, 0x2b, 0x17, 0x8c, 0xd7]
+    }
+
+    #[test]
+    fn guid_bytes_match_constants() {
+        // Self-check of the hand-serialized GUIDs used by the other tests.
+        let tiano = tiano_guid_bytes();
+        let (rest, g) = guid(&tiano).expect("tiano guid parses");
+        assert!(rest.is_empty());
+        assert_eq!(g, IFR_TIANO_GUID);
+        let framework = framework_guid_bytes();
+        let (rest, g) = guid(&framework).expect("framework guid parses");
+        assert!(rest.is_empty());
+        assert_eq!(g, IFR_FRAMEWORK_GUID);
+    }
+
+    #[test]
+    fn tiano_label_timeout_class_subclass() {
+        // Label (ext op 0x00) with 2-byte data -> Some(hi*100+lo)
+        let mut input = tiano_guid_bytes();
+        input.extend_from_slice(&[0x00, 0x05, 0x00]);
+        let (_, p) = ifr_guid_parsed(&input).expect("label parses");
+        assert_eq!(p.Guid, IFR_TIANO_GUID);
+        assert_eq!(p.Ext, IfrGuidExt::Edk2Label(Some(5)));
+        // Same op with 1-byte data -> None (old main.rs: done=false, fallback)
+        let mut input = tiano_guid_bytes();
+        input.extend_from_slice(&[0x00, 0x05]);
+        let (_, p) = ifr_guid_parsed(&input).expect("short label parses");
+        assert_eq!(p.Ext, IfrGuidExt::Edk2Label(None));
+        // Timeout (0x02), Class (0x03), SubClass (0x04)
+        let mut input = tiano_guid_bytes();
+        input.extend_from_slice(&[0x02, 0x07, 0x00]);
+        let (_, p) = ifr_guid_parsed(&input).unwrap();
+        assert_eq!(p.Ext, IfrGuidExt::Edk2Timeout(Some(7)));
+        let mut input = tiano_guid_bytes();
+        input.extend_from_slice(&[0x03, 0x08, 0x00]);
+        let (_, p) = ifr_guid_parsed(&input).unwrap();
+        assert_eq!(p.Ext, IfrGuidExt::Edk2Class(Some(8)));
+        let mut input = tiano_guid_bytes();
+        input.extend_from_slice(&[0x04, 0x09, 0x00]);
+        let (_, p) = ifr_guid_parsed(&input).unwrap();
+        assert_eq!(p.Ext, IfrGuidExt::Edk2SubClass(Some(9)));
+    }
+
+    #[test]
+    fn tiano_banner_and_failures() {
+        // Banner (ext op 0x01): TitleId u16, LineNumber u16, Alignment u8
+        let mut input = tiano_guid_bytes();
+        input.extend_from_slice(&[0x01, 0x34, 0x12, 0x02, 0x00, 0x03]);
+        let (_, p) = ifr_guid_parsed(&input).unwrap();
+        assert_eq!(p.Ext, IfrGuidExt::Edk2Banner(IfrGuidEdk2Banner {
+            TitleId: 0x1234,
+            LineNumber: 2,
+            Alignment: 3,
+        }));
+        // Truncated banner -> Edk2Unknown (old main.rs: done=false, fallback)
+        let mut input = tiano_guid_bytes();
+        input.extend_from_slice(&[0x01, 0x34, 0x12]);
+        let (_, p) = ifr_guid_parsed(&input).unwrap();
+        assert_eq!(p.Ext, IfrGuidExt::Edk2Unknown);
+        // Unknown extended op -> Edk2Unknown
+        let mut input = tiano_guid_bytes();
+        input.extend_from_slice(&[0x99, 0x00]);
+        let (_, p) = ifr_guid_parsed(&input).unwrap();
+        assert_eq!(p.Ext, IfrGuidExt::Edk2Unknown);
+        // Empty extended data -> Edk2Unknown (ifr_guid_edk2 needs 1 byte)
+        let input = tiano_guid_bytes();
+        let (_, p) = ifr_guid_parsed(&input).unwrap();
+        assert_eq!(p.Ext, IfrGuidExt::Edk2Unknown);
+        assert_eq!(p.Data, &[][..]);
+    }
+
+    #[test]
+    fn framework_option_key_and_var_eq_name() {
+        // OptionKey (ext op 0x00): QuestionId u16 then raw Data
+        let mut input = framework_guid_bytes();
+        input.extend_from_slice(&[0x00, 0x07, 0x00, 0xaa, 0xbb]);
+        let (_, p) = ifr_guid_parsed(&input).unwrap();
+        assert_eq!(p.Ext, IfrGuidExt::EdkOptionKey {
+            QuestionId: 7,
+            Data: &[0xaa, 0xbb][..],
+        });
+        // VarEqName (0x01) with 2-byte data -> Some(name_id)
+        let mut input = framework_guid_bytes();
+        input.extend_from_slice(&[0x01, 0x07, 0x00, 0x05, 0x00]);
+        let (_, p) = ifr_guid_parsed(&input).unwrap();
+        assert_eq!(p.Ext, IfrGuidExt::EdkVarEqName {
+            QuestionId: 7,
+            NameId: Some(5),
+        });
+        // VarEqName with 3-byte data -> None (old main.rs: done=false)
+        let mut input = framework_guid_bytes();
+        input.extend_from_slice(&[0x01, 0x07, 0x00, 0x05, 0x00, 0x99]);
+        let (_, p) = ifr_guid_parsed(&input).unwrap();
+        assert_eq!(p.Ext, IfrGuidExt::EdkVarEqName {
+            QuestionId: 7,
+            NameId: None,
+        });
+        // Unknown ext op -> EdkUnknown
+        let mut input = framework_guid_bytes();
+        input.extend_from_slice(&[0x77, 0x07, 0x00]);
+        let (_, p) = ifr_guid_parsed(&input).unwrap();
+        assert_eq!(p.Ext, IfrGuidExt::EdkUnknown);
+    }
+
+    #[test]
+    fn other_guid_and_short_input() {
+        let mut input = vec![0x00; 16];
+        input.extend_from_slice(&[0x01, 0x02]);
+        let (_, p) = ifr_guid_parsed(&input).unwrap();
+        assert_eq!(p.Ext, IfrGuidExt::Other);
+        assert_eq!(p.Data, &[0x01, 0x02][..]);
+        // Fewer than 16 bytes: the GUID itself cannot be parsed.
+        assert!(ifr_guid_parsed(&[0x00; 8]).is_err());
+    }
+}
+
+// Phase 3 Cluster D: 0x5F GUID extended-data dispatch moved out of main.rs.
+// main.rs keeps only formatting and string-id collection decisions.
+// Semantics preserved from the two old main.rs sites (see cluster_d_tests):
+// edk_name_id was only ever called when Data.len() == 2 and then unwrapped;
+// Banner/Label/Timeout/Class/SubClass/VarEqName only "succeeded" (done=true)
+// under the same conditions encoded by the variants below.
+#[derive(Debug, PartialEq, Eq)]
+pub enum IfrGuidExt<'a> {
+    /// Neither IFR_TIANO_GUID nor IFR_FRAMEWORK_GUID.
+    Other,
+    /// TIANO GUID, Banner extended op, banner parsed successfully.
+    Edk2Banner(IfrGuidEdk2Banner),
+    /// TIANO GUID, Label extended op: Some(name_id) only when Data.len() == 2.
+    Edk2Label(Option<u16>),
+    Edk2Timeout(Option<u16>),
+    Edk2Class(Option<u16>),
+    Edk2SubClass(Option<u16>),
+    /// TIANO GUID but the extended header/banner did not parse or the extended
+    /// op code is unknown (old main.rs: done stayed false -> generic fallback).
+    Edk2Unknown,
+    /// FRAMEWORK GUID, OptionKey extended op (always "done" in old main.rs).
+    EdkOptionKey { QuestionId: u16, Data: &'a [u8] },
+    /// FRAMEWORK GUID, VarEqName: NameId is Some only when Data.len() == 2.
+    EdkVarEqName { QuestionId: u16, NameId: Option<u16> },
+    /// FRAMEWORK GUID but the extended header did not parse or the op is unknown.
+    EdkUnknown,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct IfrGuidParsed<'a> {
+    pub Guid: Guid,
+    /// Raw bytes after the 16-byte GUID (old main.rs generic fallback print).
+    pub Data: &'a [u8],
+    pub Ext: IfrGuidExt<'a>,
+}
+
+fn edk_name_id_if_len2(data: &[u8]) -> Option<u16> {
+    // Old main.rs called edk_name_id(...).unwrap() only inside
+    // `if data.len() == 2`; with exactly two bytes the parse cannot fail, so
+    // this is panic-free and output-identical.
+    if data.len() == 2 {
+        if let Ok((_, id)) = edk_name_id(data) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+pub fn ifr_guid_parsed(input: &[u8]) -> nom8::IResult<&[u8], IfrGuidParsed<'_>> {
+    let (rest, g) = ifr_guid(input)?;
+    let ext = match g.Guid {
+        IFR_TIANO_GUID => match ifr_guid_edk2(g.Data) {
+            Ok((_, e)) => match e.ExtendedOpCode {
+                IfrEdk2ExtendOpCode::Banner => match ifr_guid_edk2_banner(e.Data) {
+                    Ok((_, b)) => IfrGuidExt::Edk2Banner(b),
+                    Err(_) => IfrGuidExt::Edk2Unknown,
+                },
+                IfrEdk2ExtendOpCode::Label => IfrGuidExt::Edk2Label(edk_name_id_if_len2(e.Data)),
+                IfrEdk2ExtendOpCode::Timeout => IfrGuidExt::Edk2Timeout(edk_name_id_if_len2(e.Data)),
+                IfrEdk2ExtendOpCode::Class => IfrGuidExt::Edk2Class(edk_name_id_if_len2(e.Data)),
+                IfrEdk2ExtendOpCode::SubClass => IfrGuidExt::Edk2SubClass(edk_name_id_if_len2(e.Data)),
+                IfrEdk2ExtendOpCode::Unknown(_) => IfrGuidExt::Edk2Unknown,
+            },
+            Err(_) => IfrGuidExt::Edk2Unknown,
+        },
+        IFR_FRAMEWORK_GUID => match ifr_guid_edk(g.Data) {
+            Ok((_, e)) => match e.ExtendedOpCode {
+                IfrEdkExtendOpCode::OptionKey => IfrGuidExt::EdkOptionKey {
+                    QuestionId: e.QuestionId,
+                    Data: e.Data,
+                },
+                IfrEdkExtendOpCode::VarEqName => IfrGuidExt::EdkVarEqName {
+                    QuestionId: e.QuestionId,
+                    NameId: edk_name_id_if_len2(e.Data),
+                },
+                IfrEdkExtendOpCode::Unknown(_) => IfrGuidExt::EdkUnknown,
+            },
+            Err(_) => IfrGuidExt::EdkUnknown,
+        },
+        _ => IfrGuidExt::Other,
+    };
+    Ok((rest, IfrGuidParsed {
+        Guid: g.Guid,
+        Data: g.Data,
+        Ext: ext,
+    }))
+}
+
+#[cfg(test)]
+mod task6_tests {
+    use super::*;
+
+    #[test]
+    fn form_candidate_len5_clean_err() {
+        // len_raw = 0x0200_0005: form-package type bits, len = 5.
+        // Old arithmetic: len - 0x04 - 0x01 - 0x02 = 5 - 7 underflows.
+        let data = [0x05, 0x00, 0x00, 0x02, 0x0E];
+        assert!(hii_form_package_candidate(&data).is_err(),
+            "len 5 must be a clean Err, not an underflow panic (Task 6)");
+    }
+
+    #[test]
+    fn form_candidate_len6_clean_err() {
+        let data = [0x06, 0x00, 0x00, 0x02, 0x0E, 0x00];
+        assert!(hii_form_package_candidate(&data).is_err(),
+            "len 6 must be a clean Err, not an underflow panic (Task 6)");
+    }
+
+    #[test]
+    fn form_candidate_valid_minimal_len7_parses() {
+        // len = 7 = header(4) + FormSet op(1) + End(2); skip = 0 and the last
+        // two bytes must be le_u16 0x0229 (End op 0x29 with length 0x02).
+        let data = [0x07, 0x00, 0x00, 0x02, 0x0E, 0x29, 0x02];
+        let (rest, cand) = hii_form_package_candidate(&data).expect("len 7 candidate parses");
+        assert_eq!(cand.len(), 7);
+        assert!(rest.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod ext_tests {
+    use super::*;
+
+    fn ext_block(kind: u8, width: usize, payload: &[u8]) -> Vec<u8> {
+        // Well-formed per §33.3.6.2.3 + EDK2: Length = WHOLE block size.
+        let total = 1 + 1 + width + payload.len();
+        let mut v = vec![kind, 0x10];
+        match width {
+            1 => v.push(total as u8),
+            2 => v.extend_from_slice(&(total as u16).to_le_bytes()),
+            _ => v.extend_from_slice(&(total as u32).to_le_bytes()),
+        }
+        v.extend_from_slice(payload);
+        v
+    }
+
+    fn check_ext(kind: u8, width: usize) {
+        let payload = [0xAA, 0xBB, 0xCC, 0xDD];
+        let mut block = ext_block(kind, width, &payload);
+        let total = block.len();
+        block.extend_from_slice(&[0x10, 0x41, 0x00]); // following SCSU "A"
+        let (rest, b) = hii_sibt_block(&block).expect("ext block parses");
+        assert_eq!(b.Data.as_ref().map(|d| d.len()), Some(total - 1),
+            "Data must be Length-1 bytes after BlockType");
+        assert_eq!(block.len() - rest.len(), total,
+            "stream must advance exactly Length bytes (spec + EDK2)");
+        let (rest2, b2) = hii_sibt_block(rest).expect("following block must still parse");
+        assert_eq!(b2.Type, HiiSibtType::StringScsu);
+        assert!(rest2.is_empty());
+    }
+
+    #[test]
+    fn ext1_advances_exactly_length() { check_ext(0x30, 1); }
+
+    #[test]
+    fn ext2_advances_exactly_length() { check_ext(0x31, 2); }
+
+    #[test]
+    fn ext4_advances_exactly_length() { check_ext(0x32, 4); }
+
+    #[test]
+    fn ext_short_length_is_clean_err_not_panic() {
+        // Length smaller than its own headers must be a clean Err, never a panic.
+        // Surplus trailing bytes ensure the CURRENT code would parse Ok (take(l)
+        // succeeds), so this test distinguishes the guard from input exhaustion.
+        let surplus = [0xAA; 16];
+        let mut b1 = vec![0x30, 0x10, 0x02];
+        b1.extend_from_slice(&surplus);
+        assert!(hii_sibt_block(&b1).is_err(), "ext1 len 2 < 3");
+        let mut b2 = vec![0x31, 0x10, 0x03, 0x00];
+        b2.extend_from_slice(&surplus);
+        assert!(hii_sibt_block(&b2).is_err(), "ext2 len 3 < 4");
+        let mut b4 = vec![0x32, 0x10, 0x05, 0x00, 0x00, 0x00];
+        b4.extend_from_slice(&surplus);
+        assert!(hii_sibt_block(&b4).is_err(), "ext4 len 5 < 6");
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn sibt_string_map_tolerates_none_data_without_panicking() {
+        // R1-F2 hardening: manually constructed non-End blocks with Data=None
+        // must not panic the consumer (previously block.Data.unwrap() panicked).
+        let blocks = vec![
+            HiiSibtBlock { Type: HiiSibtType::StringScsu, Data: None },
+            HiiSibtBlock { Type: HiiSibtType::StringsUcs2, Data: None },
+            HiiSibtBlock { Type: HiiSibtType::Skip2, Data: None },
+            HiiSibtBlock { Type: HiiSibtType::Skip1, Data: None },
+            HiiSibtBlock { Type: HiiSibtType::End, Data: None },
+        ];
+        let map = sibt_string_map(&blocks);
+        assert_eq!(map.get(&0).map(|s| s.as_str()), Some(""),
+            "string id 0 is always the empty string");
+        assert_eq!(map.len(), 1, "no strings can be recovered from None payloads");
+    }
+}
+
+#[cfg(test)]
+mod endterm_ruling_tests {
+    // Judge ruling 2026-12-28 "a - terminate at end": the SIBT walk terminates
+    // at the first EFI_HII_SIBT_END block (UEFI 2.11 §33.3.6.2 + the in-image
+    // Insyde HiiDatabaseDxe walk). RED watched pre-fix, GREEN after.
+    use super::*;
+
+    fn ucs2_block(ch: u8) -> Vec<u8> {
+        let mut v = vec![0x14];
+        v.extend_from_slice(&(ch as u16).to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v
+    }
+
+    #[test]
+    fn walk_terminates_at_first_end() {
+        let mut input = ucs2_block(b'A');
+        input.push(0x00); // END
+        input.extend_from_slice(&ucs2_block(b'B'));
+        let (rest, blocks) = hii_sibt_blocks(&input).expect("walk must succeed");
+        assert_eq!(blocks.len(), 2, "walk must stop at the first END block");
+        assert_eq!(blocks[1].Type, HiiSibtType::End);
+        assert_eq!(rest.len(), 5, "post-END bytes are returned un-consumed");
+    }
+
+    #[test]
+    fn walk_string_map_excludes_post_end_strings() {
+        let mut input = ucs2_block(b'A');
+        input.push(0x00);
+        input.extend_from_slice(&ucs2_block(b'B'));
+        let (_, blocks) = hii_sibt_blocks(&input).expect("walk must succeed");
+        let map = sibt_string_map(&blocks);
+        assert_eq!(map.len(), 2, "only id 0 (empty) + the pre-END string");
+        assert_eq!(map.get(&1).map(|s| s.as_str()), Some("A"));
+        assert!(map.get(&2).is_none(), "post-END string must not be mapped");
+    }
+
+    #[test]
+    fn walk_first_block_end_stops_immediately() {
+        let mut input = vec![0x00];
+        input.extend_from_slice(&ucs2_block(b'A'));
+        let (rest, blocks) = hii_sibt_blocks(&input).expect("walk must succeed");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].Type, HiiSibtType::End);
+        assert_eq!(rest.len(), 5);
+    }
+
+    #[test]
+    fn walk_partial_ok_preserved_when_later_block_fails() {
+        let mut input = ucs2_block(b'A');
+        input.push(0x99); // unknown block type
+        let (rest, blocks) = hii_sibt_blocks(&input).expect("partial-Ok preserved");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(rest.len(), 1);
+    }
+
+    #[test]
+    fn walk_err_when_first_block_fails() {
+        let input = [0x99u8, 0x00, 0x00];
+        assert!(hii_sibt_blocks(&input).is_err(), "zero successes must still Err");
+    }
+
+    #[test]
+    fn walk_degenerate_ext_still_errs() {
+        // The vlab carve pattern (EXT1 Length=0) must still be rejected cleanly —
+        // protects the 6 intended exit-diff classifications.
+        let mut input = vec![0x30, 0x00, 0x00];
+        input.extend_from_slice(&[0u8; 16]);
+        assert!(hii_sibt_blocks(&input).is_err());
+    }
+}
+
+#[cfg(test)]
+mod phantom_ruling_tests {
+    // Judge ruling 2026-12-28 "b - remove phantoms": the UEFI string candidate
+    // helper requires StringInfoOffset == HdrSize (EDK2 generator invariant,
+    // verified on real packages) and a printable-ASCII language (spec CHAR8[]
+    // null-terminated language string) — kills phantoms whose "language" is
+    // string-data mojibake. RED watched pre-fix, GREEN after.
+    use super::*;
+
+    fn candidate(lang: &[u8; 5], sio: u32) -> Vec<u8> {
+        let len: u32 = 0x40;
+        let mut v = Vec::new();
+        v.extend_from_slice(&((0x04u32 << 24) | len).to_le_bytes());
+        v.extend_from_slice(&0x34u32.to_le_bytes()); // HdrSize
+        v.extend_from_slice(&sio.to_le_bytes());     // StringInfoOffset
+        v.extend_from_slice(&[0u8; 32]);             // LanguageWindow[16]
+        v.extend_from_slice(&1u16.to_le_bytes());   // LanguageName
+        v.extend_from_slice(lang);                   // 5 language bytes
+        v.push(0);                                   // NUL
+        v.extend_from_slice(&[0x14, 0x41, 0x00, 0x00, 0x00]); // UCS2 "A"
+        v.push(0x00);                                // END
+        while v.len() < len as usize {
+            v.push(0);
+        }
+        v
+    }
+
+    #[test]
+    fn candidate_accepts_wellformed() {
+        let c = candidate(b"en-US", 0x34);
+        assert!(hii_string_package_candidate(&c).is_ok());
+    }
+
+    #[test]
+    fn candidate_rejects_sio_ne_hs() {
+        let c = candidate(b"en-US", 0x40);
+        assert!(
+            hii_string_package_candidate(&c).is_err(),
+            "StringInfoOffset != HdrSize must be rejected (phantom filter)"
+        );
+    }
+
+    #[test]
+    fn candidate_rejects_non_ascii_language() {
+        let c = candidate(&[0x83, 0x48, 0x40, 0x24, 0x8b], 0x34);
+        assert!(
+            hii_string_package_candidate(&c).is_err(),
+            "non-printable-ASCII language must be rejected (phantom filter)"
+        );
+    }
+}
+

@@ -1,8 +1,8 @@
 [package]
 name = "ifrextractor"
-version = "1.6.1"
+version = "1.7.0"
 edition = "2015"
 
 [dependencies]
-nom = "4.2.3"
+nom8 = { package = "nom", version = "8.0.0" }
 sha256 = "1.6.0"
