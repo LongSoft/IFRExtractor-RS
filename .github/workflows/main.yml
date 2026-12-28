@@ -32,18 +32,23 @@ jobs:
             ./target/x86_64-apple-darwin/release/ifrextractor \
             ./target/aarch64-apple-darwin/release/ifrextractor \
             -output ./ifrextractor
+    - name: Archive release
+      run: |
+        version=$(grep '^version = ' Cargo.toml | cut -d'"' -f2)
+        mkdir -p dist
+        zip -qryj "dist/ifrextractor_${version}_macos.zip" ifrextractor
     - name: Upload to artifacts
       uses: actions/upload-artifact@v4
       with:
         name: macOS build (universal)
-        path: ifrextractor
+        path: dist/*.zip
     - name: Upload to releases
       if: github.event_name == 'release'
       uses: svenstaro/upload-release-action@v2
       with:
         repo_token: ${{ secrets.GITHUB_TOKEN }}
-        file: ifrextractor
-        asset_name: ifrextractor-macos-universal
+        file: dist/*.zip
+        file_glob: true
         tag: ${{ github.ref }}
 
   build_freebsd:
@@ -62,18 +67,25 @@ jobs:
             pkg install -y rust
           run: |
             cargo build --verbose --release
+      - name: Archive release
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zip
+          version=$(grep '^version = ' Cargo.toml | cut -d'"' -f2)
+          mkdir -p dist
+          zip -qryj "dist/ifrextractor_${version}_freebsd.zip" target/release/ifrextractor
       - name: Upload to artifacts
         uses: actions/upload-artifact@v4
         with:
           name: FreeBSD build
-          path: target/release/ifrextractor
+          path: dist/*.zip
       - name: Upload to releases
         if: github.event_name == 'release'
         uses: svenstaro/upload-release-action@v2
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: target/release/ifrextractor
-          asset_name: ifrextractor-freebsd
+          file: dist/*.zip
+          file_glob: true
           tag: ${{ github.ref }}
 
   build_linux:
@@ -86,18 +98,25 @@ jobs:
     - uses: actions/checkout@v3
     - name: Build
       run: cargo build --verbose --release
+    - name: Archive release
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y zip
+        version=$(grep '^version = ' Cargo.toml | cut -d'"' -f2)
+        mkdir -p dist
+        zip -qryj "dist/ifrextractor_${version}_linux.zip" target/release/ifrextractor
     - name: Upload to artifacts
       uses: actions/upload-artifact@v4
       with:
         name: Linux build
-        path: target/release/ifrextractor
+        path: dist/*.zip
     - name: Upload to releases
       if: github.event_name == 'release'
       uses: svenstaro/upload-release-action@v2
       with:
         repo_token: ${{ secrets.GITHUB_TOKEN }}
-        file: target/release/ifrextractor
-        asset_name: ifrextractor-linux
+        file: dist/*.zip
+        file_glob: true
         tag: ${{ github.ref }}
 
   build_windows:
@@ -109,16 +128,22 @@ jobs:
     - uses: actions/checkout@v3
     - name: Build
       run: cargo build --verbose --release
+    - name: Archive release
+      shell: pwsh
+      run: |
+        $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
+        New-Item -ItemType Directory -Force dist | Out-Null
+        Compress-Archive -Path target/release/ifrextractor.exe -DestinationPath "dist/ifrextractor_${version}_windows.zip" -Force
     - name: Upload to artifacts
       uses: actions/upload-artifact@v4
       with:
         name: Windows build
-        path: target/release/ifrextractor.exe
+        path: dist/*.zip
     - name: Upload to releases
       if: github.event_name == 'release'
       uses: svenstaro/upload-release-action@v2
       with:
         repo_token: ${{ secrets.GITHUB_TOKEN }}
-        file: target/release/ifrextractor.exe
-        asset_name: ifrextractor-windows.exe
+        file: dist/*.zip
+        file_glob: true
         tag: ${{ github.ref }}
